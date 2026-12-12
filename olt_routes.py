@@ -123,7 +123,11 @@ def olt_dashboard(request: Request, background_tasks: BackgroundTasks, pon_id: s
         vlan_badge = f'<span class="badge bg-primary fs-6">VLAN {core.h(cur_vlan)}</span>' if cur_vlan != "N/A" else '<span class="badge bg-secondary">N/A</span>'
         prof_sub = f'<div class="small text-muted">{core.h(o.get("line_profile","N/A"))} / {core.h(o.get("service_profile","N/A"))}</div>'
 
-        quick_vlan_btns += f"""
+        quick_vlan_btns = ""
+        for pr in presets:
+            is_cur = (pr["linename"] == o.get("line_profile"))
+            btn_cls = "btn-secondary disabled" if is_cur else "btn-outline-success"
+            quick_vlan_btns += f"""
             <form method="POST" action="/admin/olt/change-vlan" class="d-inline" onsubmit="return ajaxVlanForm(event,this,'{core.h(pr['vlan'])}')">
                 <input type="hidden" name="pon_id" value="{o['pon_id']}"><input type="hidden" name="onu_id" value="{o['onu_id']}">
                 <input type="hidden" name="linename" value="{core.h(pr['linename'])}"><input type="hidden" name="srvname" value="{core.h(pr['srvname'])}">
