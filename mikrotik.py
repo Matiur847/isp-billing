@@ -256,27 +256,43 @@ class MikrotikAPI(BaseRouterDriver):
             "dl_bps": 0, "ul_bps": 0, "online": False,
         }
 
+    def _find_secret_id(self, username):
+        uname = (username or "").strip()
+        if not uname:
+            return None, uname
+        res = self.talk(["/ppp/secret/print", f"?name={uname}"])
+        secret_id = next((attrs.get(".id") for st, attrs in res if st == "!re"), None)
+        if secret_id:
+            return secret_id, uname
+        target_l = uname.lower()
+        for s in self.get_all_secrets():
+            if (s.get("name") or "").strip().lower() == target_l:
+                return s["id"], s["name"]
+        return None, uname
+
     def kick_user(self, username):
         actives = self.get_active_pppoe()
-        if username in actives:
-            self.talk(["/ppp/active/remove", f"=.id={actives[username]['id']}"])
-            logger.info(f"Kicked active session for {username}")
-            return True
-        return False
+        target_l = (username or "").strip().lower()
+        kicked = False
+        for act_name, info in actives.items():
+            if act_name.strip().lower() == target_l and info.get("id"):
+                self.talk(["/ppp/active/remove", f"=.id={info['id']}"])
+                logger.info(f"Kicked active session for {act_name}")
+                kicked = True
+        return kicked
 
     def create_pppoe_secret(self, username, password, profile="default", comment=""):
-        res = self.talk(["/ppp/secret/print", f"?name={username}"])
-        if any(status == "!re" for status, _ in res):
-            return self.update_pppoe_secret(username, password, profile, comment)
-        words = ["/ppp/secret/add", f"=name={username}", f"=password={password}", "=service=pppoe", f"=profile={profile}"]
+        secret_id, exact_name = self._find_secret_id(username)
+        if secret_id:
+            return self.update_pppoe_secret(exact_name, password, profile, comment)
+        words = ["/ppp/secret/add", f"=name={username.strip()}", f"=password={password}", "=service=pppoe", f"=profile={profile}"]
         if comment:
             words.append(f"=comment={comment}")
         self.talk(words)
         return True
 
     def update_pppoe_secret(self, username, password=None, profile=None, comment=None):
-        res = self.talk(["/ppp/secret/print", f"?name={username}"])
-        secret_id = next((attrs.get(".id") for st, attrs in res if st == "!re"), None)
+        secret_id, _ = self._find_secret_id(username)
         if not secret_id:
             return False
         words = ["/ppp/secret/set", f"=.id={secret_id}"]
@@ -290,30 +306,27 @@ class MikrotikAPI(BaseRouterDriver):
         return True
 
     def set_secret_disabled(self, username, disabled=True):
-        res = self.talk(["/ppp/secret/print", f"?name={username}"])
-        secret_id = next((attrs.get(".id") for st, attrs in res if st == "!re"), None)
+        secret_id, exact_name = self._find_secret_id(username)
         if not secret_id:
             return False
         val = "yes" if disabled else "no"
         self.talk(["/ppp/secret/set", f"=.id={secret_id}", f"=disabled={val}"])
         if disabled:
-            self.kick_user(username)
+            self.kick_user(exact_name)
         return True
 
     def bind_mac(self, username, mac_address):
-        res = self.talk(["/ppp/secret/print", f"?name={username}"])
-        secret_id = next((attrs.get(".id") for st, attrs in res if st == "!re"), None)
+        secret_id, _ = self._find_secret_id(username)
         if not secret_id:
             return False
         self.talk(["/ppp/secret/set", f"=.id={secret_id}", f"=caller-id={mac_address}"])
         return True
 
     def delete_pppoe_secret(self, username):
-        res = self.talk(["/ppp/secret/print", f"?name={username}"])
-        secret_id = next((attrs.get(".id") for st, attrs in res if st == "!re"), None)
+        secret_id, exact_name = self._find_secret_id(username)
         if secret_id:
             self.talk(["/ppp/secret/remove", f"=.id={secret_id}"])
-            self.kick_user(username)
+            self.kick_user(exact_name)
             return True
         return False
 
@@ -334,8 +347,11 @@ class MikrotikAPI(BaseRouterDriver):
         if mode in ("address_list", "both"):
             if not ip_address:
                 actives = self.get_active_pppoe()
-                if username in actives:
-                    ip_address = actives[username]["address"]
+                target_l = (username or "").strip().lower()
+                for act_name, info in actives.items():
+                    if act_name.strip().lower() == target_l:
+                        ip_address = info.get("address")
+                        break
             if ip_address:
                 self.block_user(ip_address, comment=username)
         if mode in ("disable_secret", "both"):
@@ -345,12 +361,14 @@ class MikrotikAPI(BaseRouterDriver):
         self.set_secret_disabled(username, disabled=False)
         actives = self.get_active_pppoe()
         ip = None
-        if username in actives:
-            ip = actives[username]["address"]
-            self.unblock_user(ip)
-        res = self.talk(["/ip/firewall/address-list/print", "?list=Expired-Users", f"?comment={username}"])
+        target_l = (username or "").strip().lower()
+        for act_name, info in actives.items():
+            if act_name.strip().lower() == target_l:
+                ip = info.get("address")
+                self.unblock_user(ip)
+        res = self.talk(["/ip/firewall/address-list/print", "?list=Expired-Users"])
         for status, attrs in res:
-            if status == "!re" and ".id" in attrs:
+            if status == "!re" and ".id" in attrs and (attrs.get("comment") or "").strip().lower() == target_l:
                 self.talk(["/ip/firewall/address-list/remove", f"=.id={attrs['.id']}"])
         return ip
 

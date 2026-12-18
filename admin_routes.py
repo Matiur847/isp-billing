@@ -59,9 +59,18 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
         expired_names_lower = {u.strip().lower() for u in database.get_all_expired_usernames()}
         to_block = [(u, actives[u]["address"]) for u in actives if u.strip().lower() in expired_names_lower]
         active_lower = {u.strip().lower() for u in actives}
+        queued_lower = {u.strip().lower() for u, _ in to_block}
         for u in newly_expired:
-            if u.strip().lower() not in active_lower:
+            ul = u.strip().lower()
+            if ul not in active_lower and ul not in queued_lower:
                 to_block.append((u, None))
+                queued_lower.add(ul)
+        if core.get_block_mode() in ("disable_secret", "both"):
+            for ul in expired_names_lower:
+                sec = secret_by_uname.get(ul)
+                if sec and not sec.get("disabled") and ul not in queued_lower:
+                    to_block.append((sec["name"], None))
+                    queued_lower.add(ul)
         if to_block:
             background_tasks.add_task(core.enforce_expired_active_users, to_block)
 

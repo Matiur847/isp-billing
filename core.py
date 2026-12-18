@@ -134,16 +134,24 @@ def check_expired_users_task():
             actives = api.get_active_pppoe()
             mode = get_block_mode()
             expired_lower = {u.strip().lower() for u in expired_names}
-            to_block = set(newly_expired)
+            actives_by_lower = {u.strip().lower(): info for u, info in actives.items()}
+            to_block_by_lower = {u.strip().lower(): u for u in newly_expired}
             for active_u in actives:
-                if active_u.strip().lower() in expired_lower:
-                    to_block.add(active_u)
+                ul = active_u.strip().lower()
+                if ul in expired_lower:
+                    to_block_by_lower.setdefault(ul, active_u)
+            if mode in ("disable_secret", "both"):
+                for s in api.get_all_secrets():
+                    sname = (s.get("name") or "").strip()
+                    sl = sname.lower()
+                    if sl in expired_lower and not s.get("disabled"):
+                        to_block_by_lower.setdefault(sl, sname)
             blocked = 0
-            for uname in to_block:
-                ip = actives[uname]["address"] if uname in actives else None
+            for ul, uname in to_block_by_lower.items():
+                ip = actives_by_lower[ul]["address"] if ul in actives_by_lower else None
                 api.block_customer(uname, ip_address=ip, mode=mode)
                 blocked += 1
-            return {"expired_marked": len(newly_expired), "blocked": blocked}
+            return {"expired_marked": len(newly_expired), "blocked": blocked, "mode": mode}
         finally:
             api.close()
     except Exception as e:
