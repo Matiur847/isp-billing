@@ -1,6 +1,6 @@
 import datetime
 from typing import Optional
-from fastapi import APIRouter, Request, Form, UploadFile, File
+from fastapi import APIRouter, Request, Form, UploadFile, File, BackgroundTasks
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, Response
 
 import database
@@ -97,7 +97,7 @@ def admin_test_dummy_sms(request: Request, trx_id: str = Form(...), amount: floa
 
 
 @router.post("/admin/settings/save")
-def save_settings_action(request: Request, router_driver: str = Form("mikrotik_api"), mikrotik_host: str = Form(""), mikrotik_port: str = Form("8728"), mikrotik_user: str = Form("admin"), mikrotik_pass: str = Form(""), block_mode: str = Form("address_list"), olt_driver: str = Form("vsol_gpon_web"), olt_url: str = Form(""), olt_user: str = Form("admin"), olt_pass: str = Form(""), company_name: str = Form(""), bkash_number: str = Form(""), new_admin_password: str = Form(""), webhook_secret: str = Form("")):
+def save_settings_action(request: Request, background_tasks: BackgroundTasks, router_driver: str = Form("mikrotik_api"), mikrotik_host: str = Form(""), mikrotik_port: str = Form("8728"), mikrotik_user: str = Form("admin"), mikrotik_pass: str = Form(""), block_mode: str = Form("address_list"), olt_driver: str = Form("vsol_gpon_web"), olt_url: str = Form(""), olt_user: str = Form("admin"), olt_pass: str = Form(""), company_name: str = Form(""), bkash_number: str = Form(""), new_admin_password: str = Form(""), webhook_secret: str = Form("")):
     if not core.is_authenticated(request): return RedirectResponse(url="/login")
     for k, v in [("router_driver", router_driver), ("mikrotik_host", mikrotik_host.strip()), ("mikrotik_port", mikrotik_port.strip()), ("mikrotik_user", mikrotik_user.strip()), ("block_mode", block_mode), ("olt_driver", olt_driver), ("olt_url", olt_url.strip()), ("olt_user", olt_user.strip()), ("company_name", company_name.strip()), ("bkash_number", bkash_number.strip())]:
         database.set_setting(k, v)
@@ -105,6 +105,8 @@ def save_settings_action(request: Request, router_driver: str = Form("mikrotik_a
     if olt_pass.strip(): database.set_setting("olt_pass", olt_pass.strip())
     if webhook_secret.strip(): database.set_setting("webhook_secret", webhook_secret.strip())
     core.clear_caches()
+    if block_mode in ("disable_secret", "both"):
+        background_tasks.add_task(core.check_expired_users_task)
     if new_admin_password.strip():
         database.set_setting("admin_password", new_admin_password.strip())
         token = core.get_serializer().dumps({"auth": True, "ph": core.pass_hash(new_admin_password.strip())})

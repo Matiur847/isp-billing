@@ -18,6 +18,22 @@ class BaseRouterDriver:
     def connect(self): raise NotImplementedError
     def close(self): raise NotImplementedError
     def test_connection(self): raise NotImplementedError
+    def get_active_pppoe_simple(self):
+        res = self.talk(["/ppp/active/print"])
+        users = {}
+        for status, attrs in res:
+            if status == "!re":
+                name = attrs.get("name")
+                if name:
+                    users[name] = {
+                        "address": attrs.get("address", "0.0.0.0"),
+                        "uptime": attrs.get("uptime", "0s"),
+                        "id": attrs.get(".id", ""),
+                        "caller_id": attrs.get("caller-id", "No MAC"),
+                        "session_id": attrs.get("session-id", ""),
+                    }
+        return users
+
     def get_active_pppoe(self): raise NotImplementedError
     def get_all_secrets(self): raise NotImplementedError
     def get_profiles(self): raise NotImplementedError
@@ -174,6 +190,22 @@ class MikrotikAPI(BaseRouterDriver):
             pass
         return ""
 
+    def get_active_pppoe_simple(self):
+        res = self.talk(["/ppp/active/print"])
+        users = {}
+        for status, attrs in res:
+            if status == "!re":
+                name = attrs.get("name")
+                if name:
+                    users[name] = {
+                        "address": attrs.get("address", "0.0.0.0"),
+                        "uptime": attrs.get("uptime", "0s"),
+                        "id": attrs.get(".id", ""),
+                        "caller_id": attrs.get("caller-id", "No MAC"),
+                        "session_id": attrs.get("session-id", ""),
+                    }
+        return users
+
     def get_active_pppoe(self):
         res = self.talk(["/ppp/active/print"])
         iface_bytes = {}
@@ -271,7 +303,7 @@ class MikrotikAPI(BaseRouterDriver):
         return None, uname
 
     def kick_user(self, username):
-        actives = self.get_active_pppoe()
+        actives = self.get_active_pppoe_simple()
         target_l = (username or "").strip().lower()
         kicked = False
         for act_name, info in actives.items():
@@ -308,9 +340,13 @@ class MikrotikAPI(BaseRouterDriver):
     def set_secret_disabled(self, username, disabled=True):
         secret_id, exact_name = self._find_secret_id(username)
         if not secret_id:
+            logger.warning(f"PPPoE secret not found in MikroTik for {username}")
             return False
         val = "yes" if disabled else "no"
-        self.talk(["/ppp/secret/set", f"=.id={secret_id}", f"=disabled={val}"])
+        res = self.talk(["/ppp/secret/set", f"=.id={secret_id}", f"=disabled={val}"])
+        for st, attrs in res:
+            if st in ("!trap", "!fatal"):
+                raise RuntimeError(f"MikroTik secret set failed for {exact_name}: {attrs.get('message', st)}")
         if disabled:
             self.kick_user(exact_name)
         return True
@@ -346,7 +382,7 @@ class MikrotikAPI(BaseRouterDriver):
     def block_customer(self, username, ip_address=None, mode="address_list"):
         if mode in ("address_list", "both"):
             if not ip_address:
-                actives = self.get_active_pppoe()
+                actives = self.get_active_pppoe_simple()
                 target_l = (username or "").strip().lower()
                 for act_name, info in actives.items():
                     if act_name.strip().lower() == target_l:
@@ -359,7 +395,7 @@ class MikrotikAPI(BaseRouterDriver):
 
     def unblock_user_by_name(self, username):
         self.set_secret_disabled(username, disabled=False)
-        actives = self.get_active_pppoe()
+        actives = self.get_active_pppoe_simple()
         ip = None
         target_l = (username or "").strip().lower()
         for act_name, info in actives.items():

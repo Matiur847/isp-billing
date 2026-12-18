@@ -3,6 +3,8 @@ import hashlib
 import secrets
 import datetime
 import logging
+import time
+import threading
 from typing import Optional
 from fastapi import Request
 from itsdangerous import URLSafeSerializer, BadSignature
@@ -16,6 +18,31 @@ COOKIE_NAME = "admin_session"
 
 PROFILES_CACHE = {"ts": 0.0, "data": ["default", "Profile-Line2", "Profile-Line3"]}
 OLT_CACHE = {}
+_RECENT_UNBLOCK = {}
+_RECENT_LOCK = threading.Lock()
+
+
+def mark_recently_unblocked(username: str):
+    ul = (username or "").strip().lower()
+    if not ul:
+        return
+    with _RECENT_LOCK:
+        _RECENT_UNBLOCK[ul] = time.time()
+
+
+def was_recently_unblocked(username: str, ttl: float = 20.0) -> bool:
+    ul = (username or "").strip().lower()
+    if not ul:
+        return False
+    now = time.time()
+    with _RECENT_LOCK:
+        ts = _RECENT_UNBLOCK.get(ul)
+        if ts is None:
+            return False
+        if now - ts <= ttl:
+            return True
+        _RECENT_UNBLOCK.pop(ul, None)
+        return False
 
 
 def clear_caches():
@@ -63,10 +90,13 @@ def get_block_mode() -> str:
 
 
 def unblock_in_mikrotik(username: str):
+    mark_recently_unblocked(username)
     try:
         api = get_mikrotik_conn()
-        api.unblock_user_by_name(username)
-        api.close()
+        try:
+            api.unblock_user_by_name(username)
+        finally:
+            api.close()
     except Exception as e:
         logger.error(f"Unblock failed for {username}: {e}")
 
@@ -74,8 +104,10 @@ def unblock_in_mikrotik(username: str):
 def block_in_mikrotik(username: str, ip_address: Optional[str] = None):
     try:
         api = get_mikrotik_conn()
-        api.block_customer(username, ip_address=ip_address, mode=get_block_mode())
-        api.close()
+        try:
+            api.block_customer(username, ip_address=ip_address, mode=get_block_mode())
+        finally:
+            api.close()
     except Exception as e:
         logger.error(f"Block failed for {username}: {e}")
 
@@ -84,9 +116,14 @@ def enforce_expired_active_users(expired_ips: list):
     try:
         api = get_mikrotik_conn()
         mode = get_block_mode()
-        for uname, ip in expired_ips:
-            api.block_customer(uname, ip_address=ip, mode=mode)
-        api.close()
+        try:
+            for uname, ip in expired_ips:
+                try:
+                    api.block_customer(uname, ip_address=ip, mode=mode)
+                except Exception as ue:
+                    logger.error(f"Enforce expired failed for {uname}: {ue}")
+        finally:
+            api.close()
     except Exception as e:
         logger.error(f"Enforce expired failed: {e}")
 
@@ -126,12 +163,20 @@ def check_expired_users_task():
         return {"expired_marked": 0, "blocked": 0, "error": str(e)}
 
     try:
-        expired_names = database.get_all_expired_usernames()
-        if not expired_names:
-            return {"expired_marked": len(newly_expired), "blocked": 0}
         api = get_mikrotik_conn()
         try:
-            actives = api.get_active_pppoe()
+            actives = api.get_active_pppoe_simple()
+            all_secrets = api.get_all_secrets()
+            disabled_in_mk = [
+                (s.get("name") or "").strip()
+                for s in all_secrets
+                if s.get("disabled") and not was_recently_unblocked(s.get("name") or "")
+            ]
+            mk_disabled_synced = database.sync_mikrotik_disabled_customers(disabled_in_mk) if disabled_in_mk else 0
+
+            expired_names = database.get_all_expired_usernames()
+            if not expired_names:
+                return {"expired_marked": len(newly_expired), "mk_disabled_synced": mk_disabled_synced, "blocked": 0}
             mode = get_block_mode()
             expired_lower = {u.strip().lower() for u in expired_names}
             actives_by_lower = {u.strip().lower(): info for u, info in actives.items()}
@@ -141,7 +186,7 @@ def check_expired_users_task():
                 if ul in expired_lower:
                     to_block_by_lower.setdefault(ul, active_u)
             if mode in ("disable_secret", "both"):
-                for s in api.get_all_secrets():
+                for s in all_secrets:
                     sname = (s.get("name") or "").strip()
                     sl = sname.lower()
                     if sl in expired_lower and not s.get("disabled"):
@@ -149,9 +194,12 @@ def check_expired_users_task():
             blocked = 0
             for ul, uname in to_block_by_lower.items():
                 ip = actives_by_lower[ul]["address"] if ul in actives_by_lower else None
-                api.block_customer(uname, ip_address=ip, mode=mode)
-                blocked += 1
-            return {"expired_marked": len(newly_expired), "blocked": blocked, "mode": mode}
+                try:
+                    api.block_customer(uname, ip_address=ip, mode=mode)
+                    blocked += 1
+                except Exception as ue:
+                    logger.error(f"Block customer failed for {uname}: {ue}")
+            return {"expired_marked": len(newly_expired), "mk_disabled_synced": mk_disabled_synced, "blocked": blocked, "mode": mode}
         finally:
             api.close()
     except Exception as e:

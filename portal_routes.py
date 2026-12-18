@@ -150,6 +150,7 @@ def process_payment(background_tasks: BackgroundTasks, username: str = Form(...)
     company = core.h(core.get_company_name())
     success, message = database.verify_and_apply_payment(username, trx_id)
     if success:
+        core.mark_recently_unblocked(username)
         background_tasks.add_task(core.unblock_in_mikrotik, username)
         ac, ic, hd = "alert-success", "🎉", "পেমেন্ট সফল হয়েছে!"
     else:

@@ -54,8 +54,19 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
         mk_error = str(e)
 
     secret_by_uname = {(s.get("name") or "").strip().lower(): s for s in secrets_list}
+    actives_by_lower = {k.strip().lower(): v for k, v in actives.items()}
+    block_mode = core.get_block_mode()
 
     if mk_online:
+        mk_disabled_names = [
+            (s.get("name") or "").strip()
+            for s in secrets_list
+            if s.get("disabled") and not core.was_recently_unblocked(s.get("name") or "")
+        ]
+        if mk_disabled_names and database.sync_mikrotik_disabled_customers(mk_disabled_names) > 0:
+            customers = database.get_all_customers()
+            stats = database.get_stats()
+
         expired_names_lower = {u.strip().lower() for u in database.get_all_expired_usernames()}
         to_block = [(u, actives[u]["address"]) for u in actives if u.strip().lower() in expired_names_lower]
         active_lower = {u.strip().lower() for u in actives}
@@ -65,7 +76,7 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
             if ul not in active_lower and ul not in queued_lower:
                 to_block.append((u, None))
                 queued_lower.add(ul)
-        if core.get_block_mode() in ("disable_secret", "both"):
+        if block_mode in ("disable_secret", "both"):
             for ul in expired_names_lower:
                 sec = secret_by_uname.get(ul)
                 if sec and not sec.get("disabled") and ul not in queued_lower:
@@ -76,13 +87,15 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
 
     mk_badge = '<span class="badge bg-success"><i class="fa-solid fa-circle-check me-1"></i> MikroTik Online</span>' if mk_online else f'<span class="badge bg-danger" title="{core.h(mk_error)}"><i class="fa-solid fa-triangle-exclamation me-1"></i> MikroTik Offline</span>'
     db_badge = '<span class="badge bg-success-subtle text-success border border-success-subtle">PostgreSQL (Permanent)</span>' if database.IS_POSTGRES else '<span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">SQLite (Local)</span>'
+    mode_badge = '<a href="/admin/settings" class="badge bg-warning text-dark text-decoration-none"><i class="fa-solid fa-triangle-exclamation me-1"></i> ব্লকিং: Address List (Secret Disable বন্ধ)</a>' if block_mode == "address_list" else f'<span class="badge bg-info-subtle text-primary border border-info-subtle"><i class="fa-solid fa-shield-halved me-1"></i> ব্লকিং: {core.h(block_mode)}</span>'
 
     cust_rows_html = ""
     for c in customers:
         uname = c["username"]
-        sec = secret_by_uname.get(uname.strip().lower(), {})
-        is_online = uname in actives
-        act = actives.get(uname, {})
+        uname_l = uname.strip().lower()
+        sec = secret_by_uname.get(uname_l, {})
+        is_online = uname_l in actives_by_lower
+        act = actives_by_lower.get(uname_l, {})
         ip, uptime = act.get("address", "Offline"), act.get("uptime", "Offline")
         mac = act.get("caller_id") or c.get("mac_address") or sec.get("last_caller_id") or "No MAC"
         usage_gb = act.get("usage_gb", 0.0) if is_online else 0.0
@@ -181,7 +194,7 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
 </head><body class="p-2 p-md-4"><div class="container-fluid">
     {core.admin_navbar("dashboard")} {msg_alert}
     <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
-        <div class="d-flex flex-wrap align-items-center gap-2">{mk_badge} {db_badge} <span class="badge bg-dark"><i class="fa-solid fa-mobile-screen me-1 text-danger"></i> বিকাশ: {bkash_num}</span></div>
+        <div class="d-flex flex-wrap align-items-center gap-2">{mk_badge} {db_badge} {mode_badge} <span class="badge bg-dark"><i class="fa-solid fa-mobile-screen me-1 text-danger"></i> বিকাশ: {bkash_num}</span></div>
         <div class="d-flex gap-2">
             <a href="/admin/sync-mikrotik" class="btn btn-outline-primary fw-bold btn-sm" onclick="return confirm('MikroTik থেকে সব PPPoE ইউজার Import করবেন?');"><i class="fa-solid fa-rotate me-1"></i> MikroTik থেকে ইউজার সিঙ্ক</a>
             <button class="btn btn-success fw-bold btn-sm" data-bs-toggle="modal" data-bs-target="#newCustomerModal"><i class="fa-solid fa-user-plus me-1"></i> নতুন গ্রাহক</button>
@@ -198,8 +211,8 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
         <div class="col-md-5"><input type="text" id="custSearchInput" class="form-control" placeholder="গ্রাহকের নাম, ইউজার আইডি, মোবাইল, MAC বা ONU SN দিয়ে খুঁজুন..." onkeyup="filterCustomerCards()"></div>
         <div class="col-md-7 text-md-end d-flex flex-wrap justify-content-md-end gap-1">
             <button type="button" class="btn btn-sm btn-outline-primary fw-bold filter-pill active" data-filter="all" onclick="setCardFilter('all')">সব (<span id="cnt-all">{len(customers)}</span>)</button>
-            <button type="button" class="btn btn-sm btn-outline-success fw-bold filter-pill" data-filter="online" onclick="setCardFilter('online')">অনলাইন (<span id="cnt-online">{sum(1 for c in customers if c['username'] in actives)}</span>)</button>
-            <button type="button" class="btn btn-sm btn-outline-secondary fw-bold filter-pill" data-filter="offline" onclick="setCardFilter('offline')">অফলাইন (<span id="cnt-offline">{sum(1 for c in customers if c['username'] not in actives)}</span>)</button>
+            <button type="button" class="btn btn-sm btn-outline-success fw-bold filter-pill" data-filter="online" onclick="setCardFilter('online')">অনলাইন (<span id="cnt-online">{sum(1 for c in customers if c['username'].strip().lower() in actives_by_lower)}</span>)</button>
+            <button type="button" class="btn btn-sm btn-outline-secondary fw-bold filter-pill" data-filter="offline" onclick="setCardFilter('offline')">অফলাইন (<span id="cnt-offline">{sum(1 for c in customers if c['username'].strip().lower() not in actives_by_lower)}</span>)</button>
             <button type="button" class="btn btn-sm btn-outline-primary fw-bold filter-pill" data-filter="active" onclick="setCardFilter('active')">Active (<span id="cnt-active">{stats['active']}</span>)</button>
             <button type="button" class="btn btn-sm btn-outline-danger fw-bold filter-pill" data-filter="expired" onclick="setCardFilter('expired')">Expired (<span id="cnt-expired">{stats['expired']}</span>)</button>
         </div>
@@ -454,6 +467,8 @@ def update_customer_action(request: Request, background_tasks: BackgroundTasks, 
     cust = database.get_customer_by_id(cust_id)
     if cust:
         background_tasks.add_task(core.sync_secret_to_mikrotik, cust["username"], password, profile)
+        if status == "active":
+            core.mark_recently_unblocked(cust["username"])
         background_tasks.add_task(core.unblock_in_mikrotik if status == "active" else core.block_in_mikrotik, cust["username"])
     return RedirectResponse(url="/admin", status_code=303)
 
@@ -462,7 +477,9 @@ def update_customer_action(request: Request, background_tasks: BackgroundTasks, 
 def quick_extend_action(request: Request, background_tasks: BackgroundTasks, cust_id: int):
     if not core.is_authenticated(request): return RedirectResponse(url="/login")
     username, new_exp = database.extend_customer(cust_id, days=30)
-    if username: background_tasks.add_task(core.unblock_in_mikrotik, username)
+    if username:
+        core.mark_recently_unblocked(username)
+        background_tasks.add_task(core.unblock_in_mikrotik, username)
     if request.headers.get("x-ajax") == "1":
         tl, tc, sl, sc = core.calculate_expiry_label(new_exp or "", "active")
         try: exp_fmt = datetime.datetime.strptime(new_exp[:19], "%Y-%m-%d %H:%M:%S").strftime("%b %d %Y %H:%M")
@@ -479,6 +496,8 @@ def toggle_suspend_action(request: Request, background_tasks: BackgroundTasks, c
     if cust:
         ns = "expired" if cust["status"] == "active" else "active"
         database.update_customer_full(cust_id, cust["name"], cust["phone"], cust["password"], cust["package_name"], cust["package_price"], cust["profile"], cust["expiry_date"], ns)
+        if ns == "active":
+            core.mark_recently_unblocked(cust["username"])
         background_tasks.add_task(core.unblock_in_mikrotik if ns == "active" else core.block_in_mikrotik, cust["username"])
     if request.headers.get("x-ajax") == "1":
         tl, tc, sl, sc = core.calculate_expiry_label(cust["expiry_date"] if cust else "", ns)

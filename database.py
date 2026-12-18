@@ -421,6 +421,23 @@ def sync_expired_customers():
     return expired_usernames
 
 
+def sync_mikrotik_disabled_customers(disabled_usernames):
+    lower_set = {(u or "").strip().lower() for u in disabled_usernames if (u or "").strip()}
+    if not lower_set:
+        return 0
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT id, username FROM customers WHERE status = 'active'")
+    rows = _fetchall_dicts(cur)
+    to_expire = [r["id"] for r in rows if (r.get("username") or "").strip().lower() in lower_set]
+    if to_expire:
+        for cid in to_expire:
+            cur.execute(_q("UPDATE customers SET status = 'expired' WHERE id = ?"), (cid,))
+        conn.commit()
+    conn.close()
+    return len(to_expire)
+
+
 def get_expired_active_customers():
     now = datetime.datetime.now()
     conn = get_db()
@@ -484,20 +501,25 @@ def upsert_synced_secrets(secrets_list):
         uname = (s.get("name") or "").strip()
         if not uname:
             continue
-        cur.execute(_q("SELECT id FROM customers WHERE LOWER(username) = LOWER(?)"), (uname,))
-        if cur.fetchone():
+        cur.execute(_q("SELECT id, status FROM customers WHERE LOWER(username) = LOWER(?)"), (uname,))
+        existing = _fetchone_dict(cur)
+        if existing:
+            if s.get("disabled") and existing.get("status") == "active":
+                cur.execute(_q("UPDATE customers SET status = 'expired' WHERE id = ?"), (existing["id"],))
             continue
         pwd = s.get("password", "123456")
         prof = s.get("profile", "default")
         mac = s.get("caller_id", "") or s.get("last_caller_id", "")
-        status = "expired" if s.get("disabled") else "active"
+        is_disabled = bool(s.get("disabled"))
+        status = "expired" if is_disabled else "active"
+        exp_date = now_str if is_disabled else next_month
         friendly = clean_friendly_name(uname)
         cur.execute(
             _q("""
             INSERT INTO customers (username, password, name, package_name, package_price, profile, expiry_date, status, mac_address, created_at)
             VALUES (?, ?, ?, '25 Mbps', 525, ?, ?, ?, ?, ?)
             """),
-            (uname, pwd, friendly, prof, next_month, status, mac, now_str)
+            (uname, pwd, friendly, prof, exp_date, status, mac, now_str)
         )
         added += 1
     conn.commit()
