@@ -118,21 +118,37 @@ def delete_secret_from_mikrotik(username):
 
 
 def check_expired_users_task():
+    newly_expired = []
     try:
-        expired = database.get_expired_active_customers()
-        if not expired:
-            return
-        api = get_mikrotik_conn()
-        actives = api.get_active_pppoe()
-        mode = get_block_mode()
-        for row in expired:
-            uname = row["username"]
-            database.mark_customer_expired(uname)
-            ip = actives[uname]["address"] if uname in actives else None
-            api.block_customer(uname, ip_address=ip, mode=mode)
-        api.close()
+        newly_expired = database.sync_expired_customers()
     except Exception as e:
-        logger.error(f"check_expired_users_task error: {e}")
+        logger.error(f"sync_expired_customers error: {e}")
+        return {"expired_marked": 0, "blocked": 0, "error": str(e)}
+
+    try:
+        expired_names = database.get_all_expired_usernames()
+        if not expired_names:
+            return {"expired_marked": len(newly_expired), "blocked": 0}
+        api = get_mikrotik_conn()
+        try:
+            actives = api.get_active_pppoe()
+            mode = get_block_mode()
+            expired_lower = {u.strip().lower() for u in expired_names}
+            to_block = set(newly_expired)
+            for active_u in actives:
+                if active_u.strip().lower() in expired_lower:
+                    to_block.add(active_u)
+            blocked = 0
+            for uname in to_block:
+                ip = actives[uname]["address"] if uname in actives else None
+                api.block_customer(uname, ip_address=ip, mode=mode)
+                blocked += 1
+            return {"expired_marked": len(newly_expired), "blocked": blocked}
+        finally:
+            api.close()
+    except Exception as e:
+        logger.error(f"check_expired_users_task MikroTik error: {e}")
+        return {"expired_marked": len(newly_expired), "blocked": 0, "mikrotik_error": str(e)}
 
 
 def parse_mk_dt(dt_str: str):
@@ -173,12 +189,8 @@ def format_offline_ago(router_now, last_logout_str: str) -> str:
 
 def calculate_expiry_label(expiry_str: str, status_str: str):
     now = datetime.datetime.now()
-    try:
-        if len(expiry_str or "") == 10:
-            exp_dt = datetime.datetime.strptime(expiry_str, "%Y-%m-%d")
-        else:
-            exp_dt = datetime.datetime.strptime((expiry_str or "")[:19], "%Y-%m-%d %H:%M:%S")
-    except Exception:
+    exp_dt = database.parse_expiry_dt(expiry_str)
+    if exp_dt is None:
         return "Expired", "bg-danger text-white", "Suspended", "bg-warning-subtle text-warning-emphasis border border-warning-subtle"
 
     if exp_dt < now:

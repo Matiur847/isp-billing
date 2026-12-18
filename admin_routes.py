@@ -30,6 +30,7 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
         return RedirectResponse(url="/login")
 
     company = core.h(core.get_company_name())
+    newly_expired = database.sync_expired_customers()
     customers = database.get_all_customers()
     stats = database.get_stats()
     bkash_num = core.h(database.get_setting("bkash_number", "01XXXXXXXXX"))
@@ -55,8 +56,12 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
     secret_by_uname = {(s.get("name") or "").strip().lower(): s for s in secrets_list}
 
     if mk_online:
-        expired_names = database.get_all_expired_usernames()
-        to_block = [(u, actives[u]["address"]) for u in actives if u in expired_names]
+        expired_names_lower = {u.strip().lower() for u in database.get_all_expired_usernames()}
+        to_block = [(u, actives[u]["address"]) for u in actives if u.strip().lower() in expired_names_lower]
+        active_lower = {u.strip().lower() for u in actives}
+        for u in newly_expired:
+            if u.strip().lower() not in active_lower:
+                to_block.append((u, None))
         if to_block:
             background_tasks.add_task(core.enforce_expired_active_users, to_block)
 
@@ -174,20 +179,20 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
         </div>
     </div>
     <div class="row g-3 mb-4">
-        <div class="col-6 col-md-3"><div class="stat-card bg-primary shadow-sm" style="cursor:pointer;" onclick="setCardFilter('all')"><small class="fw-bold opacity-75">মোট গ্রাহক</small><h2 class="fw-bold mb-0">{stats['total']}</h2></div></div>
-        <div class="col-6 col-md-3"><div class="stat-card bg-success shadow-sm" style="cursor:pointer;" onclick="setCardFilter('active')"><small class="fw-bold opacity-75">সচল গ্রাহক</small><h2 class="fw-bold mb-0">{stats['active']}</h2></div></div>
-        <div class="col-6 col-md-3"><div class="stat-card bg-danger shadow-sm" style="cursor:pointer;" onclick="setCardFilter('expired')"><small class="fw-bold opacity-75">মেয়াদোত্তীর্ণ</small><h2 class="fw-bold mb-0">{stats['expired']}</h2></div></div>
+        <div class="col-6 col-md-3"><div class="stat-card bg-primary shadow-sm" style="cursor:pointer;" onclick="setCardFilter('all')"><small class="fw-bold opacity-75">মোট গ্রাহক</small><h2 class="fw-bold mb-0" id="stat-total">{stats['total']}</h2></div></div>
+        <div class="col-6 col-md-3"><div class="stat-card bg-success shadow-sm" style="cursor:pointer;" onclick="setCardFilter('active')"><small class="fw-bold opacity-75">সচল গ্রাহক</small><h2 class="fw-bold mb-0" id="stat-active">{stats['active']}</h2></div></div>
+        <div class="col-6 col-md-3"><div class="stat-card bg-danger shadow-sm" style="cursor:pointer;" onclick="setCardFilter('expired')"><small class="fw-bold opacity-75">মেয়াদোত্তীর্ণ</small><h2 class="fw-bold mb-0" id="stat-expired">{stats['expired']}</h2></div></div>
         <div class="col-6 col-md-3"><a href="/admin/payments" class="text-decoration-none"><div class="stat-card bg-dark shadow-sm"><small class="fw-bold opacity-75">মোট কালেকশন (দেখুন ➔)</small><h2 class="fw-bold mb-0">{stats['total_revenue']} ৳</h2></div></a></div>
     </div>
     {edit_form_html}
     <div class="card p-3 mb-3 bg-white border-0 shadow-sm"><div class="row align-items-center g-2">
         <div class="col-md-5"><input type="text" id="custSearchInput" class="form-control" placeholder="গ্রাহকের নাম, ইউজার আইডি, মোবাইল, MAC বা ONU SN দিয়ে খুঁজুন..." onkeyup="filterCustomerCards()"></div>
         <div class="col-md-7 text-md-end d-flex flex-wrap justify-content-md-end gap-1">
-            <button type="button" class="btn btn-sm btn-outline-primary fw-bold filter-pill active" data-filter="all" onclick="setCardFilter('all')">সব ({len(customers)})</button>
-            <button type="button" class="btn btn-sm btn-outline-success fw-bold filter-pill" data-filter="online" onclick="setCardFilter('online')">অনলাইন ({sum(1 for c in customers if c['username'] in actives)})</button>
-            <button type="button" class="btn btn-sm btn-outline-secondary fw-bold filter-pill" data-filter="offline" onclick="setCardFilter('offline')">অফলাইন ({sum(1 for c in customers if c['username'] not in actives)})</button>
-            <button type="button" class="btn btn-sm btn-outline-primary fw-bold filter-pill" data-filter="active" onclick="setCardFilter('active')">Active ({stats['active']})</button>
-            <button type="button" class="btn btn-sm btn-outline-danger fw-bold filter-pill" data-filter="expired" onclick="setCardFilter('expired')">Expired ({stats['expired']})</button>
+            <button type="button" class="btn btn-sm btn-outline-primary fw-bold filter-pill active" data-filter="all" onclick="setCardFilter('all')">সব (<span id="cnt-all">{len(customers)}</span>)</button>
+            <button type="button" class="btn btn-sm btn-outline-success fw-bold filter-pill" data-filter="online" onclick="setCardFilter('online')">অনলাইন (<span id="cnt-online">{sum(1 for c in customers if c['username'] in actives)}</span>)</button>
+            <button type="button" class="btn btn-sm btn-outline-secondary fw-bold filter-pill" data-filter="offline" onclick="setCardFilter('offline')">অফলাইন (<span id="cnt-offline">{sum(1 for c in customers if c['username'] not in actives)}</span>)</button>
+            <button type="button" class="btn btn-sm btn-outline-primary fw-bold filter-pill" data-filter="active" onclick="setCardFilter('active')">Active (<span id="cnt-active">{stats['active']}</span>)</button>
+            <button type="button" class="btn btn-sm btn-outline-danger fw-bold filter-pill" data-filter="expired" onclick="setCardFilter('expired')">Expired (<span id="cnt-expired">{stats['expired']}</span>)</button>
         </div>
     </div></div>
     <div id="customerCardsContainer">{cust_rows_html or '<div class="alert alert-light text-center">কোনো গ্রাহক নেই।</div>'}</div>
@@ -221,6 +226,20 @@ function setCardFilter(f){{
     document.querySelectorAll(".filter-pill").forEach(b=>b.classList.toggle("active",b.dataset.filter===f));
     filterCustomerCards();
 }}
+function updateFilterCounts(){{
+    const cards=document.querySelectorAll(".customer-card");
+    let total=cards.length, active=0, expired=0, online=0, offline=0;
+    cards.forEach(c=>{{
+        if(c.getAttribute("data-status")==="active")active++;
+        else if(c.getAttribute("data-status")==="expired")expired++;
+        if(c.getAttribute("data-online")==="online")online++;
+        else offline++;
+    }});
+    const setTxt=(id,v)=>{{const e=document.getElementById(id);if(e)e.innerText=v;}};
+    setTxt("stat-total",total);setTxt("stat-active",active);setTxt("stat-expired",expired);
+    setTxt("cnt-all",total);setTxt("cnt-online",online);setTxt("cnt-offline",offline);
+    setTxt("cnt-active",active);setTxt("cnt-expired",expired);
+}}
 function filterCustomerCards(){{
     const q=document.getElementById("custSearchInput").value.toLowerCase();
     document.querySelectorAll(".customer-card").forEach(c=>{{
@@ -251,10 +270,12 @@ async function runAjaxAction(url,act,cid){{
         const card=document.getElementById("cust-card-"+cid);
         if(!card)return false;
         const btn=card.querySelector(".btn-outline-primary.rounded-circle");
-        if(act==="delete"){{card.style.opacity="0.3";setTimeout(()=>{{card.remove();}},250);return false;}}
+        if(act==="delete"){{card.style.opacity="0.3";setTimeout(()=>{{card.remove();updateFilterCounts();filterCustomerCards();}},250);return false;}}
         if(act==="kick"){{
             card.dataset.online="offline";
             card.querySelector(".online-wrap").innerHTML='<span class="badge bg-secondary-subtle text-secondary border border-secondary-subtle rounded-pill px-2">○ Offline</span> <span class="text-danger small fw-bold">• এইমাত্র</span>';
+            updateFilterCounts();
+            filterCustomerCards();
         }}
         if(act==="bind"){{
             card.querySelector(".bind-wrap").innerHTML=d.bound?'<span class="badge bg-primary-subtle text-primary border border-primary-subtle"><i class="fa-solid fa-lock"></i> Bound</span>':'<span class="badge bg-light text-muted border"><i class="fa-solid fa-lock-open"></i> Unbound</span>';
@@ -270,6 +291,7 @@ async function runAjaxAction(url,act,cid){{
                 nb.className=d.status==="active"?"btn btn-sm btn-outline-danger fw-bold net-toggle-btn":"btn btn-sm btn-success fw-bold net-toggle-btn";
                 nb.innerHTML=d.status==="active"?'<i class="fa-solid fa-power-off"></i> Off':'<i class="fa-solid fa-power-off"></i> On';
             }}
+            updateFilterCounts();
             filterCustomerCards();
         }}
     }}catch(err){{showToast("নেটওয়ার্ক ত্রুটি!",false);}}

@@ -16,6 +16,7 @@ def olt_dashboard(request: Request, background_tasks: BackgroundTasks, pon_id: s
         return RedirectResponse(url="/login")
 
     company = core.h(core.get_company_name())
+    database.sync_expired_customers()
     customers = database.get_all_customers()
     cust_by_uname = {c["username"].strip().lower(): c for c in customers}
 

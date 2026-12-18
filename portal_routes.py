@@ -49,8 +49,8 @@ async def sms_webhook(request: Request):
 
 @router.get("/api/cron/check-expiry")
 def trigger_expiry_check():
-    core.check_expired_users_task()
-    return {"status": "success", "message": "Expiry check executed"}
+    res = core.check_expired_users_task()
+    return {"status": "success", "message": "Expiry check executed", **res}
 
 
 @router.get("/login", response_class=HTMLResponse)
@@ -88,6 +88,7 @@ def do_logout():
 
 @router.get("/", response_class=HTMLResponse)
 def customer_portal(query: Optional[str] = None, user_id: Optional[int] = None):
+    database.sync_expired_customers()
     company = core.h(core.get_company_name())
     bkash_num = core.h(database.get_setting("bkash_number", "01XXXXXXXXX"))
     selected_customer = database.get_customer_by_id(user_id) if user_id else None

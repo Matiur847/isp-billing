@@ -387,14 +387,48 @@ def get_customer_by_username(username):
     return row
 
 
-def get_expired_active_customers():
+def parse_expiry_dt(expiry_str: str):
+    s = (expiry_str or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%b %d %Y %H:%M", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            val = s[:19] if fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%d-%m-%Y %H:%M:%S") and len(s) >= 19 else s
+            return datetime.datetime.strptime(val, fmt)
+        except Exception:
+            pass
+    return None
+
+
+def sync_expired_customers():
+    now = datetime.datetime.now()
     conn = get_db()
     cur = conn.cursor()
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    cur.execute(_q("SELECT * FROM customers WHERE expiry_date < ? AND status = 'active'"), (now_str,))
+    cur.execute("SELECT id, username, expiry_date FROM customers WHERE status = 'active'")
+    rows = _fetchall_dicts(cur)
+    expired_ids = []
+    expired_usernames = []
+    for r in rows:
+        exp_dt = parse_expiry_dt(r.get("expiry_date") or "")
+        if exp_dt is not None and exp_dt < now:
+            expired_ids.append(r["id"])
+            expired_usernames.append(r["username"])
+    if expired_ids:
+        for cid in expired_ids:
+            cur.execute(_q("UPDATE customers SET status = 'expired' WHERE id = ?"), (cid,))
+        conn.commit()
+    conn.close()
+    return expired_usernames
+
+
+def get_expired_active_customers():
+    now = datetime.datetime.now()
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM customers WHERE status = 'active'")
     rows = _fetchall_dicts(cur)
     conn.close()
-    return rows
+    return [r for r in rows if (dt := parse_expiry_dt(r.get("expiry_date") or "")) is not None and dt < now]
 
 
 def get_all_expired_usernames():
