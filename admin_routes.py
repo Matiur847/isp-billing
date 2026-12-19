@@ -1,5 +1,6 @@
 import re
 import time
+import asyncio
 import datetime
 from typing import Optional
 from urllib.parse import urlparse
@@ -780,7 +781,7 @@ async def router_reverse_proxy(request: Request, rest: str = ""):
     ref_path = path_part
     if "/rproxy/" in ref_hdr:
         ref_path = "/" + ref_hdr.split("/rproxy/", 1)[1].split("#", 1)[0]
-    fwd_headers = {"Host": host_hdr, "Origin": origin_hdr, "Referer": f"{origin_hdr}{ref_path}"}
+    fwd_headers = {"Host": host_hdr, "Origin": origin_hdr, "Referer": f"{origin_hdr}{ref_path}", "Connection": "close"}
     for hk in ("accept", "accept-language", "content-type", "authorization", "user-agent", "x-requested-with"):
         if hk in request.headers:
             fwd_headers[hk] = request.headers[hk]
@@ -791,23 +792,26 @@ async def router_reverse_proxy(request: Request, rest: str = ""):
     visited_hops = set()
     req_method = request.method
     req_data = body if body else None
-    http_sess = core.get_router_http_session()
 
-    for _hop in range(4):
+    def _do_upstream(m, u, hdrs, cks, data):
+        with core.get_router_http_session() as s:
+            return s.request(
+                method=m,
+                url=u,
+                headers=hdrs,
+                cookies=cks,
+                data=data,
+                timeout=(4, 8),
+                verify=False,
+                allow_redirects=False,
+            )
+
+    for _hop in range(3):
         target_url = f"{cur_scheme}://{ext_host}:{ext_port}{cur_path}"
         hop_key = (req_method, target_url)
         visited_hops.add(hop_key)
         try:
-            upstream = http_sess.request(
-                method=req_method,
-                url=target_url,
-                headers=fwd_headers,
-                cookies=fwd_cookies,
-                data=req_data,
-                timeout=15,
-                verify=False,
-                allow_redirects=False,
-            )
+            upstream = await asyncio.to_thread(_do_upstream, req_method, target_url, dict(fwd_headers), dict(fwd_cookies), req_data)
         except Exception as e:
             return HTMLResponse(
                 f'<html><body style="font-family:sans-serif;padding:30px;"><h3>রাউটারে সংযোগ হয়নি</h3><p>{core.h(str(e))}</p><p class="small">কাস্টমারের রাউটারে Remote Management ({t_port}) চালু আছে কি না দেখুন।</p><a href="/admin">ফিরে যান</a></body></html>',

@@ -253,14 +253,14 @@ def get_router_http_session() -> requests.Session:
 def probe_customer_router(direct_url: str, target_ip: str, target_port: int):
     host_hdr = f"{target_ip}:{int(target_port)}" if int(target_port) not in (80, 443) else target_ip
     try:
-        sess = get_router_http_session()
-        resp = sess.get(
-            direct_url,
-            headers={"Host": host_hdr, "User-Agent": "Mozilla/5.0"},
-            timeout=5,
-            verify=False,
-            allow_redirects=False,
-        )
+        with get_router_http_session() as sess:
+            resp = sess.get(
+                direct_url,
+                headers={"Host": host_hdr, "User-Agent": "Mozilla/5.0", "Connection": "close"},
+                timeout=(3, 5),
+                verify=False,
+                allow_redirects=False,
+            )
         loc = resp.headers.get("location", "")
         msg = f"HTTP {resp.status_code}" + (f" -> {loc}" if loc else "")
         return True, msg
@@ -296,13 +296,17 @@ def auto_connect_customer_router(cust: dict, ttl_seconds: int = 600) -> dict:
     if not host or not ext_port:
         raise ValueError("Settings-এ OLT Web URL সেট করা নেই!")
 
+    existing = get_router_access_state()
+    uname_l = (cust.get("username") or "").strip().lower()
+    if existing and (existing.get("username") or "").strip().lower() == uname_l and (float(existing.get("expires_at") or 0) - time.time() > 60):
+        return existing
+
     api = get_mikrotik_conn()
     found_port = None
     found_scheme = None
     last_err = ""
     try:
         actives = api.get_active_pppoe_simple()
-        uname_l = (cust.get("username") or "").strip().lower()
         act = next((v for k, v in actives.items() if k.strip().lower() == uname_l), None)
         if not act or not act.get("address") or act["address"] == "0.0.0.0":
             raise ValueError("গ্রাহক এখন অফলাইন আছেন, তাই রাউটারে ঢোকা যাচ্ছে না!")
@@ -317,11 +321,9 @@ def auto_connect_customer_router(cust: dict, ttl_seconds: int = 600) -> dict:
             (443, "https"),
             (8080, "http"),
             (8080, "https"),
-            (8081, "http"),
             (8443, "https"),
             (8888, "http"),
-            (8000, "http"),
-            (9090, "http"),
+            (8081, "http"),
         ]
         queue = []
         for item in base_candidates:
@@ -331,63 +333,63 @@ def auto_connect_customer_router(cust: dict, ttl_seconds: int = 600) -> dict:
         rule_id = api.set_customer_router_forward(target_ip, queue[0][0])
         current_nat_port = queue[0][0]
         tried = set()
-        http_sess = get_router_http_session()
         first_non_timeout_err = ""
 
-        while queue:
-            port, scheme = queue.pop(0)
-            if (port, scheme) in tried:
-                continue
-            tried.add((port, scheme))
+        with get_router_http_session() as http_sess:
+            while queue:
+                port, scheme = queue.pop(0)
+                if (port, scheme) in tried:
+                    continue
+                tried.add((port, scheme))
 
-            if port != current_nat_port:
-                api.update_customer_router_port(port, rule_id=rule_id)
-                current_nat_port = port
+                if port != current_nat_port:
+                    api.update_customer_router_port(port, rule_id=rule_id)
+                    current_nat_port = port
 
-            host_hdr = f"{target_ip}:{port}" if port not in (80, 443) else target_ip
-            probe_url = f"{scheme}://{host}:{ext_port}/"
-            t_out = 3.5 if port in (saved_port, 443, 80, 8080) else 2.0
-            try:
-                resp = http_sess.get(
-                    probe_url,
-                    headers={"Host": host_hdr, "User-Agent": "Mozilla/5.0", "Connection": "close"},
-                    timeout=t_out,
-                    verify=False,
-                    allow_redirects=False,
-                )
-            except requests.exceptions.SSLError as e:
-                last_err = str(e)
-                if not first_non_timeout_err:
-                    first_non_timeout_err = last_err
-                continue
-            except requests.exceptions.RequestException as e:
-                last_err = str(e)
-                if not first_non_timeout_err and "timed out" not in last_err.lower():
-                    first_non_timeout_err = last_err
-                if scheme == "http" and (port, "https") not in tried and "RemoteDisconnected" in str(e):
-                    queue.insert(0, (port, "https"))
-                continue
+                host_hdr = f"{target_ip}:{port}" if port not in (80, 443) else target_ip
+                probe_url = f"{scheme}://{host}:{ext_port}/"
+                t_out = (2.5, 3.0) if port in (saved_port, 443, 80, 8080) else (1.8, 2.0)
+                try:
+                    resp = http_sess.get(
+                        probe_url,
+                        headers={"Host": host_hdr, "User-Agent": "Mozilla/5.0", "Connection": "close"},
+                        timeout=t_out,
+                        verify=False,
+                        allow_redirects=False,
+                    )
+                except requests.exceptions.SSLError as e:
+                    last_err = str(e)
+                    if not first_non_timeout_err:
+                        first_non_timeout_err = last_err
+                    continue
+                except requests.exceptions.RequestException as e:
+                    last_err = str(e)
+                    if not first_non_timeout_err and "timed out" not in last_err.lower():
+                        first_non_timeout_err = last_err
+                    if scheme == "http" and (port, "https") not in tried and "RemoteDisconnected" in str(e):
+                        queue.insert(0, (port, "https"))
+                    continue
 
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = (resp.headers.get("location") or "").strip()
-                parsed = urlparse(loc)
-                redir_scheme = (parsed.scheme or scheme).lower()
-                redir_port = parsed.port or (443 if redir_scheme == "https" else (80 if parsed.scheme else port))
-                if (parsed.scheme or parsed.port) and (redir_port != port or redir_scheme != scheme):
-                    if (redir_port, redir_scheme) not in tried:
-                        queue.insert(0, (redir_port, redir_scheme))
-                        continue
-                found_port, found_scheme = port, scheme
-                break
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = (resp.headers.get("location") or "").strip()
+                    parsed = urlparse(loc)
+                    redir_scheme = (parsed.scheme or scheme).lower()
+                    redir_port = parsed.port or (443 if redir_scheme == "https" else (80 if parsed.scheme else port))
+                    if (parsed.scheme or parsed.port) and (redir_port != port or redir_scheme != scheme):
+                        if (redir_port, redir_scheme) not in tried:
+                            queue.insert(0, (redir_port, redir_scheme))
+                            continue
+                    found_port, found_scheme = port, scheme
+                    break
 
-            if resp.status_code == 400 and scheme == "http":
-                if (port, "https") not in tried:
-                    queue.insert(0, (port, "https"))
-                continue
+                if resp.status_code == 400 and scheme == "http":
+                    if (port, "https") not in tried:
+                        queue.insert(0, (port, "https"))
+                    continue
 
-            if resp.status_code < 500:
-                found_port, found_scheme = port, scheme
-                break
+                if resp.status_code < 500:
+                    found_port, found_scheme = port, scheme
+                    break
     finally:
         api.close()
 
