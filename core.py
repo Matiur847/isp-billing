@@ -232,6 +232,10 @@ class LegacyRouterTLSAdapter(HTTPAdapter):
         ctx.verify_mode = ssl.CERT_NONE
         ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
         try:
+            ctx.minimum_version = ssl.TLSVersion.TLSv1
+        except Exception:
+            pass
+        try:
             ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
         except Exception:
             pass
@@ -346,7 +350,7 @@ def auto_connect_customer_router(cust: dict, ttl_seconds: int = 600) -> dict:
             try:
                 resp = http_sess.get(
                     probe_url,
-                    headers={"Host": host_hdr, "User-Agent": "Mozilla/5.0"},
+                    headers={"Host": host_hdr, "User-Agent": "Mozilla/5.0", "Connection": "close"},
                     timeout=t_out,
                     verify=False,
                     allow_redirects=False,

@@ -776,7 +776,11 @@ async def router_reverse_proxy(request: Request, rest: str = ""):
     cur_scheme = t_scheme
     cur_path = path_part + (f"?{request.url.query}" if request.url.query else "")
 
-    fwd_headers = {"Host": host_hdr, "Origin": origin_hdr, "Referer": f"{origin_hdr}{path_part}"}
+    ref_hdr = request.headers.get("referer") or ""
+    ref_path = path_part
+    if "/rproxy/" in ref_hdr:
+        ref_path = "/" + ref_hdr.split("/rproxy/", 1)[1].split("#", 1)[0]
+    fwd_headers = {"Host": host_hdr, "Origin": origin_hdr, "Referer": f"{origin_hdr}{ref_path}"}
     for hk in ("accept", "accept-language", "content-type", "authorization", "user-agent", "x-requested-with"):
         if hk in request.headers:
             fwd_headers[hk] = request.headers[hk]
@@ -903,7 +907,7 @@ async def router_reverse_proxy(request: Request, rest: str = ""):
     resp = Response(content=content, status_code=upstream.status_code, headers=resp_headers)
     for ck, cv in upstream.cookies.items():
         if ck != core.COOKIE_NAME:
-            resp.set_cookie(key=ck, value=cv, path="/rproxy", httponly=False, samesite="lax")
+            resp.set_cookie(key=ck, value=cv, path="/", httponly=False, samesite="lax")
     return resp
 
 

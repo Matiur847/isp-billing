@@ -1,7 +1,8 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 import database
 import core
@@ -48,3 +49,10 @@ app.include_router(portal_routes.router)
 app.include_router(admin_routes.router)
 app.include_router(olt_routes.router)
 app.include_router(settings_routes.router)
+
+
+@app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+async def router_fallback_proxy(request: Request, full_path: str):
+    if full_path.startswith(("admin", "api")) or not core.is_authenticated(request) or not core.get_router_access_state():
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return await admin_routes.router_reverse_proxy(request, rest=full_path)
