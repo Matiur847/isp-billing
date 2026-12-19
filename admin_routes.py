@@ -33,10 +33,9 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
     newly_expired = database.sync_expired_customers()
     customers = database.get_all_customers()
     stats = database.get_stats()
-    bkash_num = core.h(database.get_setting("bkash_number", "01XXXXXXXXX"))
     edit_cust = database.get_customer_by_id(edit_id) if edit_id else None
 
-    actives, secrets_list, mk_online, mk_error = {}, [], False, ""
+    actives, secrets_list, mk_online = {}, [], False
     profiles = core.PROFILES_CACHE["data"]
     router_now = None
     try:
@@ -50,20 +49,21 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
         router_now = core.parse_mk_dt(api.get_router_clock())
         api.close()
         mk_online = True
-    except Exception as e:
-        mk_error = str(e)
+    except Exception:
+        pass
 
     secret_by_uname = {(s.get("name") or "").strip().lower(): s for s in secrets_list}
     actives_by_lower = {k.strip().lower(): v for k, v in actives.items()}
     block_mode = core.get_block_mode()
 
     if mk_online:
-        mk_disabled_names = [
-            (s.get("name") or "").strip()
+        skip_disable = {
+            (s.get("name") or "").strip().lower()
             for s in secrets_list
-            if s.get("disabled") and not core.was_recently_unblocked(s.get("name") or "")
-        ]
-        if mk_disabled_names and database.sync_mikrotik_disabled_customers(mk_disabled_names) > 0:
+            if s.get("disabled") and core.was_recently_unblocked(s.get("name") or "")
+        }
+        mk_added, mk_disabled_synced = database.sync_mikrotik_all(secrets_list, skip_disable_lower=skip_disable)
+        if mk_added or mk_disabled_synced:
             customers = database.get_all_customers()
             stats = database.get_stats()
 
@@ -84,10 +84,6 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
                     queued_lower.add(ul)
         if to_block:
             background_tasks.add_task(core.enforce_expired_active_users, to_block)
-
-    mk_badge = '<span class="badge bg-success"><i class="fa-solid fa-circle-check me-1"></i> MikroTik Online</span>' if mk_online else f'<span class="badge bg-danger" title="{core.h(mk_error)}"><i class="fa-solid fa-triangle-exclamation me-1"></i> MikroTik Offline</span>'
-    db_badge = '<span class="badge bg-success-subtle text-success border border-success-subtle">PostgreSQL (Permanent)</span>' if database.IS_POSTGRES else '<span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle">SQLite (Local)</span>'
-    mode_badge = '<a href="/admin/settings" class="badge bg-warning text-dark text-decoration-none"><i class="fa-solid fa-triangle-exclamation me-1"></i> ব্লকিং: Address List (Secret Disable বন্ধ)</a>' if block_mode == "address_list" else f'<span class="badge bg-info-subtle text-primary border border-info-subtle"><i class="fa-solid fa-shield-halved me-1"></i> ব্লকিং: {core.h(block_mode)}</span>'
 
     cust_rows_html = ""
     for c in customers:
@@ -193,12 +189,8 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
 <style>body{{background:#eef2f6;font-family:'Segoe UI',sans-serif;}}.card{{border-radius:12px;}}.stat-card{{border-radius:12px;padding:18px;color:white;}}.action-btn{{border-radius:10px;padding:10px 12px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:6px;font-size:14px;text-decoration:none;}}</style>
 </head><body class="p-2 p-md-4"><div class="container-fluid">
     {core.admin_navbar("dashboard")} {msg_alert}
-    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
-        <div class="d-flex flex-wrap align-items-center gap-2">{mk_badge} {db_badge} {mode_badge} <span class="badge bg-dark"><i class="fa-solid fa-mobile-screen me-1 text-danger"></i> বিকাশ: {bkash_num}</span></div>
-        <div class="d-flex gap-2">
-            <a href="/admin/sync-mikrotik" class="btn btn-outline-primary fw-bold btn-sm" onclick="return confirm('MikroTik থেকে সব PPPoE ইউজার Import করবেন?');"><i class="fa-solid fa-rotate me-1"></i> MikroTik থেকে ইউজার সিঙ্ক</a>
-            <button class="btn btn-success fw-bold btn-sm" data-bs-toggle="modal" data-bs-target="#newCustomerModal"><i class="fa-solid fa-user-plus me-1"></i> নতুন গ্রাহক</button>
-        </div>
+    <div class="d-flex justify-content-end mb-3">
+        <button class="btn btn-success fw-bold btn-sm" data-bs-toggle="modal" data-bs-target="#newCustomerModal"><i class="fa-solid fa-user-plus me-1"></i> নতুন গ্রাহক</button>
     </div>
     <div class="row g-3 mb-4">
         <div class="col-6 col-md-3"><div class="stat-card bg-primary shadow-sm" style="cursor:pointer;" onclick="setCardFilter('all')"><small class="fw-bold opacity-75">মোট গ্রাহক</small><h2 class="fw-bold mb-0" id="stat-total">{stats['total']}</h2></div></div>
@@ -238,7 +230,7 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
 </div></div></div>
 
 <div class="modal fade" id="opticalModal" tabindex="-1"><div class="modal-dialog modal-dialog-centered"><div class="modal-content border-0 shadow"><div class="modal-header bg-dark text-white"><h5 class="modal-title fw-bold"><i class="fa-solid fa-signal text-info me-2"></i>ONU Optical Signal</h5><button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button></div><div class="modal-body" id="opticalModalBody">লোড হচ্ছে...</div></div></div></div>
-<div class="modal fade" id="newCustomerModal" tabindex="-1"><div class="modal-dialog modal-lg"><div class="modal-content"><div class="modal-header bg-primary text-white"><h5 class="modal-title fw-bold">নতুন গ্রাহক যুক্ত করুন</h5><button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button></div><form method="POST" action="/admin/create-customer"><div class="modal-body"><div class="row g-3"><div class="col-md-6"><label class="form-label fw-bold">PPPoE ইউজার আইডি *</label><input type="text" name="username" class="form-control" required></div><div class="col-md-6"><label class="form-label fw-bold">PPPoE পাসওয়ার্ড *</label><input type="text" name="password" class="form-control" value="123456" required></div><div class="col-md-6"><label class="form-label fw-bold">গ্রাহকের নাম</label><input type="text" name="name" class="form-control"></div><div class="col-md-6"><label class="form-label fw-bold">মোবাইল নম্বর</label><input type="text" name="phone" class="form-control"></div><div class="col-md-4"><label class="form-label fw-bold">প্যাকেজ নাম</label><input type="text" name="package_name" class="form-control" value="25 Mbps"></div><div class="col-md-4"><label class="form-label fw-bold">মাসিক বিল (৳)</label><input type="number" name="package_price" class="form-control" value="525"></div><div class="col-md-4"><label class="form-label fw-bold">প্রোফাইল</label><select name="profile" class="form-select">{profile_options('default')}</select></div><div class="col-md-6"><label class="form-label fw-bold">প্রাথমিক মেয়াদ (দিন)</label><input type="number" name="days_valid" class="form-control" value="30"></div></div></div><div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">বন্ধ</button><button type="submit" class="btn btn-primary fw-bold">সংরক্ষণ ও সিঙ্ক</button></div></form></div></div></div>
+<div class="modal fade" id="newCustomerModal" tabindex="-1"><div class="modal-dialog modal-lg"><div class="modal-content"><div class="modal-header bg-primary text-white"><h5 class="modal-title fw-bold">নতুন গ্রাহক যুক্ত করুন</h5><button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button></div><form method="POST" action="/admin/create-customer"><div class="modal-body"><div class="row g-3"><div class="col-md-6"><label class="form-label fw-bold">PPPoE ইউজার আইডি *</label><input type="text" name="username" class="form-control" required></div><div class="col-md-6"><label class="form-label fw-bold">PPPoE পাসওয়ার্ড *</label><input type="text" name="password" class="form-control" value="123456" required></div><div class="col-md-6"><label class="form-label fw-bold">গ্রাহকের নাম</label><input type="text" name="name" class="form-control"></div><div class="col-md-6"><label class="form-label fw-bold">মোবাইল নম্বর</label><input type="text" name="phone" class="form-control"></div><div class="col-md-4"><label class="form-label fw-bold">প্যাকেজ নাম</label><input type="text" name="package_name" class="form-control" value="25 Mbps"></div><div class="col-md-4"><label class="form-label fw-bold">মাসিক বিল (৳)</label><input type="number" name="package_price" class="form-control" value="525"></div><div class="col-md-4"><label class="form-label fw-bold">প্রোফাইল</label><select name="profile" class="form-select">{profile_options('default')}</select></div><div class="col-md-6"><label class="form-label fw-bold">প্রাথমিক মেয়াদ (দিন)</label><input type="number" name="days_valid" class="form-control" value="30"></div></div></div><div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">বন্ধ</button><button type="submit" class="btn btn-primary fw-bold">সংরক্ষণ করুন</button></div></form></div></div></div>
 
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 <script>

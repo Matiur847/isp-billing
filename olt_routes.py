@@ -5,7 +5,6 @@ from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 
 import database
 import core
-from olt import normalize_mac
 
 router = APIRouter()
 
@@ -18,7 +17,6 @@ def olt_dashboard(request: Request, background_tasks: BackgroundTasks, pon_id: s
     company = core.h(core.get_company_name())
     database.sync_expired_customers()
     customers = database.get_all_customers()
-    cust_by_uname = {c["username"].strip().lower(): c for c in customers}
 
     actives, secrets_list = {}, []
     try:
@@ -29,22 +27,7 @@ def olt_dashboard(request: Request, background_tasks: BackgroundTasks, pon_id: s
     except Exception:
         pass
 
-    cust_by_mac = {}
-    for c in customers:
-        if c.get("mac_address"):
-            cust_by_mac[normalize_mac(c["mac_address"])] = c
-    for s in secrets_list:
-        uname_l = (s.get("name") or "").strip().lower()
-        if uname_l not in cust_by_uname:
-            continue
-        for raw_mac in (s.get("caller_id", ""), s.get("last_caller_id", "")):
-            cid = normalize_mac(raw_mac)
-            if cid:
-                cust_by_mac[cid] = cust_by_uname[uname_l]
-    for uname, act in actives.items():
-        cid = normalize_mac(act.get("caller_id", ""))
-        if cid and uname.strip().lower() in cust_by_uname:
-            cust_by_mac[cid] = cust_by_uname[uname.strip().lower()]
+    cust_by_mac = core.build_cust_mac_map(customers, actives, secrets_list)
 
     cust_by_onu, cust_by_sn = {}, {}
     for c in customers:
@@ -55,22 +38,17 @@ def olt_dashboard(request: Request, background_tasks: BackgroundTasks, pon_id: s
 
     olt_data = {"pon_ports": [], "onus": [], "online": 0, "offline": 0, "total": 0, "line_profiles": [], "service_profiles": [], "vlan_presets": []}
     olt_error = ""
-    cached = core.OLT_CACHE.get(pon_id)
-    if not refresh and cached and (time.time() - cached["ts"] < 30):
-        olt_data = cached["data"]
-    else:
-        try:
-            olt_data = core.get_olt_conn().get_onus(pon_id=None if pon_id == "all" else pon_id)
-            core.OLT_CACHE[pon_id] = {"ts": time.time(), "data": olt_data}
-        except Exception as e:
-            olt_error = str(e)
+    try:
+        olt_data = core.get_olt_conn().get_onus(pon_id=None if pon_id == "all" else pon_id)
+        core.OLT_CACHE[pon_id] = {"ts": time.time(), "data": olt_data}
+    except Exception as e:
+        olt_error = str(e)
 
     pon_all_cls = "btn-primary" if pon_id == "all" else "btn-outline-primary"
     pon_buttons = f'<a href="/admin/olt?pon_id=all" class="btn btn-sm {pon_all_cls} fw-bold">সব PON</a>'
     for p in olt_data["pon_ports"]:
         p_cls = "btn-primary" if str(p["id"]) == str(pon_id) else "btn-outline-primary"
         pon_buttons += f' <a href="/admin/olt?pon_id={p["id"]}" class="btn btn-sm {p_cls} fw-bold">{core.h(p["name"])}</a>'
-    pon_buttons += f' <a href="/admin/olt?pon_id={core.h(pon_id)}&refresh=1" class="btn btn-sm btn-outline-success fw-bold ms-2"><i class="fa-solid fa-rotate"></i> রিফ্রেশ</a>'
 
     cust_options = "".join(
         f'<option value="{c["id"]}">{core.h(c["name"] or c["username"])} ({core.h(c["username"])}) {core.h(c.get("phone") or "")}</option>'

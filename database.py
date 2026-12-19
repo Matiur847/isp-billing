@@ -490,27 +490,36 @@ def create_customer(username, password, name, phone, package_name, package_price
     return success, err
 
 
-def upsert_synced_secrets(secrets_list):
+def sync_mikrotik_all(secrets_list, skip_disable_lower=None):
+    skip_set = skip_disable_lower or set()
     conn = get_db()
     cur = conn.cursor()
+    cur.execute("SELECT id, username, status FROM customers")
+    existing_map = {
+        (r["username"] or "").strip().lower(): (r["id"], r["status"])
+        for r in _fetchall_dicts(cur)
+        if (r.get("username") or "").strip()
+    }
     now = datetime.datetime.now()
     next_month = (now + datetime.timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     added = 0
+    disabled_updated = 0
     for s in secrets_list:
         uname = (s.get("name") or "").strip()
         if not uname:
             continue
-        cur.execute(_q("SELECT id, status FROM customers WHERE LOWER(username) = LOWER(?)"), (uname,))
-        existing = _fetchone_dict(cur)
-        if existing:
-            if s.get("disabled") and existing.get("status") == "active":
-                cur.execute(_q("UPDATE customers SET status = 'expired' WHERE id = ?"), (existing["id"],))
+        ul = uname.lower()
+        is_disabled = bool(s.get("disabled"))
+        if ul in existing_map:
+            cid, st = existing_map[ul]
+            if is_disabled and st == "active" and ul not in skip_set:
+                cur.execute(_q("UPDATE customers SET status = 'expired' WHERE id = ?"), (cid,))
+                disabled_updated += 1
             continue
         pwd = s.get("password", "123456")
         prof = s.get("profile", "default")
         mac = s.get("caller_id", "") or s.get("last_caller_id", "")
-        is_disabled = bool(s.get("disabled"))
         status = "expired" if is_disabled else "active"
         exp_date = now_str if is_disabled else next_month
         friendly = clean_friendly_name(uname)
@@ -521,9 +530,16 @@ def upsert_synced_secrets(secrets_list):
             """),
             (uname, pwd, friendly, prof, exp_date, status, mac, now_str)
         )
+        existing_map[ul] = (None, status)
         added += 1
-    conn.commit()
+    if added or disabled_updated:
+        conn.commit()
     conn.close()
+    return added, disabled_updated
+
+
+def upsert_synced_secrets(secrets_list):
+    added, _ = sync_mikrotik_all(secrets_list)
     return added
 
 

@@ -11,7 +11,7 @@ from itsdangerous import URLSafeSerializer, BadSignature
 
 import database
 from mikrotik import get_router_driver
-from olt import get_olt_driver
+from olt import get_olt_driver, normalize_mac
 
 logger = logging.getLogger("billing_app")
 COOKIE_NAME = "admin_session"
@@ -136,6 +136,73 @@ def save_auto_links_task(links: list):
             logger.error(f"Auto link failed for cust {cust_id}: {e}")
 
 
+def build_cust_mac_map(customers: list, actives: dict, secrets_list: list) -> dict:
+    cust_by_uname = {c["username"].strip().lower(): c for c in customers}
+    cust_by_mac = {}
+    for c in customers:
+        if c.get("mac_address"):
+            cust_by_mac[normalize_mac(c["mac_address"])] = c
+    for s in secrets_list:
+        uname_l = (s.get("name") or "").strip().lower()
+        if uname_l not in cust_by_uname:
+            continue
+        for raw_mac in (s.get("caller_id", ""), s.get("last_caller_id", "")):
+            cid = normalize_mac(raw_mac)
+            if cid:
+                cust_by_mac[cid] = cust_by_uname[uname_l]
+    for uname, act in actives.items():
+        cid = normalize_mac(act.get("caller_id", ""))
+        if cid and uname.strip().lower() in cust_by_uname:
+            cust_by_mac[cid] = cust_by_uname[uname.strip().lower()]
+    return cust_by_mac
+
+
+def auto_sync_olt_links_task():
+    if not database.get_setting("olt_url", "").strip():
+        return {"linked": 0}
+    try:
+        customers = database.get_all_customers()
+        actives, secrets_list = {}, []
+        try:
+            api = get_mikrotik_conn()
+            try:
+                actives = api.get_active_pppoe_simple()
+                secrets_list = api.get_all_secrets()
+            finally:
+                api.close()
+        except Exception:
+            pass
+
+        cust_by_mac = build_cust_mac_map(customers, actives, secrets_list)
+        cust_by_onu, cust_by_sn = {}, {}
+        for c in customers:
+            if c.get("olt_pon") and c.get("olt_onuid"):
+                cust_by_onu[(int(c["olt_pon"]), int(c["olt_onuid"]))] = c
+            if c.get("onu_sn"):
+                cust_by_sn[c["onu_sn"].strip().upper()] = c
+
+        olt_data = get_olt_conn().get_onus(pon_id=None)
+        links = []
+        for o in olt_data.get("onus", []):
+            if cust_by_onu.get((o["pon_id"], o["onu_id"])) or cust_by_sn.get((o.get("sn") or "").strip().upper()):
+                continue
+            matched = []
+            seen_ids = set()
+            for omac in o.get("macs", []):
+                mc = cust_by_mac.get(omac)
+                if mc and mc["id"] not in seen_ids:
+                    matched.append(mc)
+                    seen_ids.add(mc["id"])
+            if len(matched) == 1:
+                links.append((matched[0]["id"], o["pon_id"], o["onu_id"], o.get("sn") or ""))
+        if links:
+            save_auto_links_task(links)
+        return {"linked": len(links)}
+    except Exception as e:
+        logger.error(f"auto_sync_olt_links_task error: {e}")
+        return {"linked": 0, "error": str(e)}
+
+
 def sync_secret_to_mikrotik(username, password, profile="default"):
     try:
         api = get_mikrotik_conn()
@@ -167,16 +234,16 @@ def check_expired_users_task():
         try:
             actives = api.get_active_pppoe_simple()
             all_secrets = api.get_all_secrets()
-            disabled_in_mk = [
-                (s.get("name") or "").strip()
+            skip_disable = {
+                (s.get("name") or "").strip().lower()
                 for s in all_secrets
-                if s.get("disabled") and not was_recently_unblocked(s.get("name") or "")
-            ]
-            mk_disabled_synced = database.sync_mikrotik_disabled_customers(disabled_in_mk) if disabled_in_mk else 0
+                if s.get("disabled") and was_recently_unblocked(s.get("name") or "")
+            }
+            mk_added, mk_disabled_synced = database.sync_mikrotik_all(all_secrets, skip_disable_lower=skip_disable)
 
             expired_names = database.get_all_expired_usernames()
             if not expired_names:
-                return {"expired_marked": len(newly_expired), "mk_disabled_synced": mk_disabled_synced, "blocked": 0}
+                return {"expired_marked": len(newly_expired), "mk_added": mk_added, "mk_disabled_synced": mk_disabled_synced, "blocked": 0}
             mode = get_block_mode()
             expired_lower = {u.strip().lower() for u in expired_names}
             actives_by_lower = {u.strip().lower(): info for u, info in actives.items()}
@@ -199,7 +266,7 @@ def check_expired_users_task():
                     blocked += 1
                 except Exception as ue:
                     logger.error(f"Block customer failed for {uname}: {ue}")
-            return {"expired_marked": len(newly_expired), "mk_disabled_synced": mk_disabled_synced, "blocked": blocked, "mode": mode}
+            return {"expired_marked": len(newly_expired), "mk_added": mk_added, "mk_disabled_synced": mk_disabled_synced, "blocked": blocked, "mode": mode}
         finally:
             api.close()
     except Exception as e:
