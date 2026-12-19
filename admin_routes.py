@@ -39,6 +39,10 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
     profiles = core.PROFILES_CACHE["data"]
     router_now = None
     try:
+        core.restore_olt_forward(force=False)
+    except Exception:
+        pass
+    try:
         api = core.get_mikrotik_conn()
         actives = api.get_active_pppoe()
         secrets_list = api.get_all_secrets()
@@ -96,8 +100,11 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
         mac = act.get("caller_id") or c.get("mac_address") or sec.get("last_caller_id") or "No MAC"
         usage_gb = act.get("usage_gb", 0.0) if is_online else 0.0
 
+        r_port = int(c.get("router_port") or 8080)
+        r_scheme = (c.get("router_scheme") or "http").strip().lower()
+        r_pass = c.get("router_pass") or ""
         if is_online:
-            online_badge = f'<span class="badge bg-success-subtle text-success border border-success-subtle rounded-pill px-2">● Online</span> <span class="text-secondary small fw-bold">{core.h(uptime)}</span> <button type="button" class="btn btn-link btn-sm p-0 ms-1 text-decoration-none badge bg-info-subtle text-primary border border-info-subtle" data-username="{core.h(uname)}" data-name="{core.h(c["name"] or uname)}" onclick="openLiveSpeedBtn(this)"><i class="fa-solid fa-chart-line"></i> Live</button>'
+            online_badge = f'<span class="badge bg-success-subtle text-success border border-success-subtle rounded-pill px-2">● Online</span> <span class="text-secondary small fw-bold">{core.h(uptime)}</span> <button type="button" class="btn btn-link btn-sm p-0 ms-1 text-decoration-none badge bg-info-subtle text-primary border border-info-subtle" data-username="{core.h(uname)}" data-name="{core.h(c["name"] or uname)}" onclick="openLiveSpeedBtn(this)"><i class="fa-solid fa-chart-line"></i> Live</button> <button type="button" class="btn btn-link btn-sm p-0 ms-1 text-decoration-none badge bg-dark-subtle text-dark border border-secondary-subtle" data-id="{c["id"]}" data-username="{core.h(uname)}" data-name="{core.h(c["name"] or uname)}" data-ip="{core.h(ip)}" data-rport="{r_port}" data-rscheme="{core.h(r_scheme)}" data-rpass="{core.h(r_pass)}" onclick="openRouterModal(this)"><i class="fa-solid fa-router"></i><i class="fa-solid fa-globe me-1"></i>Router</button>'
         else:
             ago = core.format_offline_ago(router_now, sec.get("last_logged_out", ""))
             ago_html = f' <span class="text-danger small fw-bold">• {core.h(ago)}</span>' if ago else ""
@@ -145,6 +152,7 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
                     {net_btn}
                     <button type="button" class="btn btn-outline-primary rounded-circle p-0 d-flex align-items-center justify-content-center" style="width:42px;height:42px;"
                         data-id="{c['id']}" data-name="{dname}" data-username="{core.h(uname)}" data-status="{core.h(c['status'])}"
+                        data-ip="{core.h(ip if is_online else '')}" data-rport="{r_port}" data-rscheme="{core.h(r_scheme)}" data-rpass="{core.h(r_pass)}"
                         data-mac="{core.h(act.get('caller_id', '') if is_online else '')}" data-bound="{core.h(c.get('mac_address') or '')}"
                         data-pon="{olt_pon}" data-onuid="{olt_onuid}" data-sn="{core.h(onu_sn)}" onclick="openActionDrawer(this)">
                         <i class="fa-solid fa-sliders fs-5"></i>
@@ -180,6 +188,11 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
         </div><div class="mt-3"><button type="submit" class="btn btn-success fw-bold px-4">আপডেট করুন</button> <a href="/admin" class="btn btn-secondary">বাতিল</a></div></form></div></div>"""
 
     msg_alert = f'<div class="alert alert-info alert-dismissible fade show">{core.h(msg)}<button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>' if msg else ""
+    ra_state = core.get_router_access_state()
+    ra_banner = ""
+    if ra_state:
+        rem_min = max(1, int((float(ra_state.get("expires_at", 0)) - time.time() + 59) // 60))
+        ra_banner = f'<div id="routerActiveBanner" class="alert alert-warning d-flex flex-wrap justify-content-between align-items-center gap-2 py-2"><div><i class="fa-solid fa-route me-1"></i> কাস্টমার রাউটার <b>{core.h(ra_state.get("username"))}</b> ({core.h(ra_state.get("ip"))}:{ra_state.get("port")}) এখন পোর্ট ফরওয়ার্ডে চালু আছে (~{rem_min} মিনিট বাকি)।</div><div class="d-flex gap-2"><a href="{core.h(ra_state.get("url"))}" target="_blank" class="btn btn-sm btn-primary fw-bold">রাউটার খুলুন</a><button type="button" class="btn btn-sm btn-dark fw-bold" onclick="restoreOltAccess()">OLT-তে ফিরে যান</button></div></div>'
 
     return f"""<!DOCTYPE html><html lang="bn"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{company} - Admin Dashboard</title>
@@ -188,7 +201,7 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 <style>body{{background:#eef2f6;font-family:'Segoe UI',sans-serif;}}.card{{border-radius:12px;}}.stat-card{{border-radius:12px;padding:18px;color:white;}}.action-btn{{border-radius:10px;padding:10px 12px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:6px;font-size:14px;text-decoration:none;}}</style>
 </head><body class="p-2 p-md-4"><div class="container-fluid">
-    {core.admin_navbar("dashboard")} {msg_alert}
+    {core.admin_navbar("dashboard")} {msg_alert} {ra_banner}
     <div class="d-flex justify-content-end mb-3">
         <button class="btn btn-success fw-bold btn-sm" data-bs-toggle="modal" data-bs-target="#newCustomerModal"><i class="fa-solid fa-user-plus me-1"></i> নতুন গ্রাহক</button>
     </div>
@@ -230,6 +243,19 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
 </div></div></div>
 
 <div class="modal fade" id="opticalModal" tabindex="-1"><div class="modal-dialog modal-dialog-centered"><div class="modal-content border-0 shadow"><div class="modal-header bg-dark text-white"><h5 class="modal-title fw-bold"><i class="fa-solid fa-signal text-info me-2"></i>ONU Optical Signal</h5><button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button></div><div class="modal-body" id="opticalModalBody">লোড হচ্ছে...</div></div></div></div>
+<div class="modal fade" id="routerLoginModal" tabindex="-1"><div class="modal-dialog modal-dialog-centered"><div class="modal-content border-0 shadow"><div class="modal-header bg-dark text-white"><h5 class="modal-title fw-bold"><i class="fa-solid fa-globe text-info me-2"></i>কাস্টমার রাউটার লগইন</h5><button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button></div><div class="modal-body">
+    <input type="hidden" id="rlCustId">
+    <div class="alert alert-light border py-2 mb-3 small"><b id="rlCustName"></b> (<span id="rlCustUser"></span>) • IP: <b id="rlCustIp" class="text-primary"></b></div>
+    <div class="row g-2 mb-2">
+        <div class="col-6"><label class="form-label small fw-bold">Router Remote Port</label><input type="number" id="rlPort" class="form-control" value="8080" min="1" max="65535"></div>
+        <div class="col-6"><label class="form-label small fw-bold">Protocol</label><select id="rlScheme" class="form-select"><option value="http">HTTP (http://)</option><option value="https">HTTPS (https://)</option></select></div>
+    </div>
+    <div class="d-flex gap-1 mb-3"><span class="small text-muted me-1">দ্রুত পোর্ট:</span><button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" onclick="setRlPort(8080,'http')">8080</button><button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" onclick="setRlPort(80,'http')">80</button><button type="button" class="btn btn-xs btn-outline-secondary py-0 px-2" onclick="setRlPort(443,'https')">443</button></div>
+    <div class="mb-3"><label class="form-label small fw-bold">রাউটার পাসওয়ার্ড (সংরক্ষণের জন্য)</label><div class="input-group"><input type="text" id="rlPass" class="form-control" placeholder="রাউটারের লগইন পাসওয়ার্ড"><button type="button" class="btn btn-outline-secondary" onclick="copyRlPass()" title="কপি"><i class="fa-regular fa-copy"></i></button></div></div>
+    <div id="rlResult" class="mb-2"></div>
+    <div class="d-grid gap-2"><button type="button" id="rlConnectBtn" class="btn btn-primary fw-bold" onclick="connectCustomerRouter()"><i class="fa-solid fa-up-right-from-square me-1"></i> কানেক্ট ও রাউটার খুলুন</button><button type="button" class="btn btn-outline-dark btn-sm fw-bold" onclick="restoreOltAccess()"><i class="fa-solid fa-rotate-left me-1"></i> OLT-তে ফিরে যান</button></div>
+    <div class="small text-muted mt-2">বিঃদ্রঃ কাস্টমারের রাউটারে Remote Management (port 8080/80) অন থাকতে হবে। কাজ শেষে OLT-তে ফিরে আসুন (অথবা ১০ মিনিট পর অটো ফিরে আসবে)।</div>
+</div></div></div></div>
 <div class="modal fade" id="newCustomerModal" tabindex="-1"><div class="modal-dialog modal-lg"><div class="modal-content"><div class="modal-header bg-primary text-white"><h5 class="modal-title fw-bold">নতুন গ্রাহক যুক্ত করুন</h5><button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button></div><form method="POST" action="/admin/create-customer"><div class="modal-body"><div class="row g-3"><div class="col-md-6"><label class="form-label fw-bold">PPPoE ইউজার আইডি *</label><input type="text" name="username" class="form-control" required></div><div class="col-md-6"><label class="form-label fw-bold">PPPoE পাসওয়ার্ড *</label><input type="text" name="password" class="form-control" value="123456" required></div><div class="col-md-6"><label class="form-label fw-bold">গ্রাহকের নাম</label><input type="text" name="name" class="form-control"></div><div class="col-md-6"><label class="form-label fw-bold">মোবাইল নম্বর</label><input type="text" name="phone" class="form-control"></div><div class="col-md-4"><label class="form-label fw-bold">প্যাকেজ নাম</label><input type="text" name="package_name" class="form-control" value="25 Mbps"></div><div class="col-md-4"><label class="form-label fw-bold">মাসিক বিল (৳)</label><input type="number" name="package_price" class="form-control" value="525"></div><div class="col-md-4"><label class="form-label fw-bold">প্রোফাইল</label><select name="profile" class="form-select">{profile_options('default')}</select></div><div class="col-md-6"><label class="form-label fw-bold">প্রাথমিক মেয়াদ (দিন)</label><input type="number" name="days_valid" class="form-control" value="30"></div></div></div><div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">বন্ধ</button><button type="submit" class="btn btn-primary fw-bold">সংরক্ষণ করুন</button></div></form></div></div></div>
 
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
@@ -316,6 +342,7 @@ function openActionDrawer(btn){{
     document.getElementById("actionModalTitle").innerText="Customer: #"+(parseInt(d.id)+40500)+" ("+d.name+")";
     const suspendLabel=d.status==="active"?'<i class="fa-solid fa-circle-pause"></i> Suspend':'<i class="fa-solid fa-circle-play"></i> Activate';
     const macBtn=d.bound?`<button onclick="runAjaxAction('/admin/bind-mac/${{d.id}}?unbind=1','bind',${{d.id}})" class="btn btn-outline-dark w-100 action-btn"><i class="fa-solid fa-lock-open"></i> Unbind MAC</button>`:(d.mac?`<button onclick="runAjaxAction('/admin/bind-mac/${{d.id}}?mac=${{encodeURIComponent(d.mac)}}','bind',${{d.id}})" class="btn btn-outline-dark w-100 action-btn"><i class="fa-solid fa-lock"></i> Bind MAC</button>`:`<button disabled class="btn btn-outline-secondary w-100 action-btn"><i class="fa-solid fa-lock"></i> Offline</button>`);
+    const routerBtn=d.ip?`<div class="col-6"><button onclick="actionModalInstance.hide();openRouterModal(this)" data-id="${{d.id}}" data-username="${{d.username}}" data-name="${{d.name}}" data-ip="${{d.ip}}" data-rport="${{d.rport||'8080'}}" data-rscheme="${{d.rscheme||'http'}}" data-rpass="${{d.rpass||''}}" class="btn btn-outline-dark w-100 action-btn"><i class="fa-solid fa-globe"></i> Router</button></div>`:'';
     const onuBtn=(parseInt(d.pon)>0&&parseInt(d.onuid)>0)?`<div class="col-6"><button onclick="actionModalInstance.hide();openOpticalModal(${{d.pon}},${{d.onuid}},'${{d.sn}}')" class="btn btn-outline-dark w-100 action-btn"><i class="fa-solid fa-signal text-info"></i> ONU Power</button></div>`:'';
     document.getElementById("actionButtonsGrid").innerHTML=`
         <div class="col-6"><a href="/admin?edit_id=${{d.id}}" class="btn btn-outline-primary w-100 action-btn"><i class="fa-solid fa-pen-to-square"></i> Edit</a></div>
@@ -323,7 +350,7 @@ function openActionDrawer(btn){{
         <div class="col-6"><button onclick="runAjaxAction('/admin/quick-extend/${{d.id}}','extend',${{d.id}})" class="btn btn-outline-success w-100 action-btn"><i class="fa-solid fa-calendar-plus"></i> Recharge (+30d)</button></div>
         <div class="col-6"><button onclick="runAjaxAction('/admin/kick/${{encodeURIComponent(d.username)}}','kick',${{d.id}})" class="btn btn-outline-info w-100 action-btn"><i class="fa-solid fa-plug-circle-xmark"></i> Disconnect</button></div>
         <div class="col-6"><button onclick="actionModalInstance.hide();openLiveSpeed('${{d.username}}','${{d.name}}')" class="btn btn-outline-primary w-100 action-btn"><i class="fa-solid fa-chart-line"></i> Live Speed</button></div>
-        <div class="col-6">${{macBtn}}</div>${{onuBtn}}
+        <div class="col-6">${{macBtn}}</div>${{routerBtn}}${{onuBtn}}
         <div class="col-6"><a href="/?query=${{encodeURIComponent(d.username)}}" target="_blank" class="btn btn-outline-secondary w-100 action-btn"><i class="fa-solid fa-arrow-up-right-from-square"></i> Portal</a></div>
         <div class="col-12 mt-2"><button onclick="if(confirm('আপনি কি নিশ্চিত এই গ্রাহককে মুছে ফেলতে চান?'))runAjaxAction('/admin/delete/${{d.id}}','delete',${{d.id}})" class="btn btn-outline-danger w-100 action-btn"><i class="fa-solid fa-trash"></i> Delete Account</button></div>`;
     actionModalInstance=new bootstrap.Modal(document.getElementById("actionModal"));actionModalInstance.show();
@@ -354,6 +381,51 @@ async function openOpticalModal(pon,onuid,sn){{
     try{{const r=await fetch(`/api/olt/optical?pon_id=${{pon}}&onu_id=${{onuid}}`);const d=await r.json();if(d.error){{b.innerHTML=`<div class="alert alert-danger">${{d.error}}</div>`;return;}}
     let sb='<span class="badge bg-secondary">Unknown</span>';if(d.rx_dbm!==null&&d.rx_dbm!==undefined){{sb=d.rx_dbm>=-25?'<span class="badge bg-success">ভালো (Good)</span>':(d.rx_dbm>=-27.5?'<span class="badge bg-warning text-dark">দুর্বল হচ্ছে</span>':'<span class="badge bg-danger">খুব দুর্বল / Critical</span>');}}
     b.innerHTML=`<div class="mb-2"><b>ONU:</b> GPON0/${{pon}}:${{onuid}} ${{sn?'('+sn+')':''}} ${{sb}}</div><table class="table table-bordered table-sm mb-0"><tr><th>Rx Power</th><td class="fw-bold text-primary">${{d.rx_power}}</td></tr><tr><th>Tx Power</th><td>${{d.tx_power}}</td></tr><tr><th>Distance</th><td>${{d.distance}}</td></tr><tr><th>Temperature</th><td>${{d.temperature}}</td></tr><tr><th>Voltage / Bias</th><td>${{d.voltage}} / ${{d.bias_current}}</td></tr></table>`;}}catch(e){{b.innerHTML=`<div class="alert alert-danger">${{e}}</div>`;}}
+}}
+let routerModalInstance=null;
+function setRlPort(p,s){{document.getElementById("rlPort").value=p;document.getElementById("rlScheme").value=s;}}
+function copyRlPass(){{const v=document.getElementById("rlPass").value;if(!v)return;navigator.clipboard.writeText(v).then(()=>showToast("পাসওয়ার্ড কপি হয়েছে!",true));}}
+function openRouterModal(btn){{
+    const d=btn.dataset;
+    document.getElementById("rlCustId").value=d.id;
+    document.getElementById("rlCustName").innerText=d.name||d.username;
+    document.getElementById("rlCustUser").innerText=d.username;
+    document.getElementById("rlCustIp").innerText=d.ip||"Offline";
+    document.getElementById("rlPort").value=d.rport||"8080";
+    document.getElementById("rlScheme").value=d.rscheme||"http";
+    document.getElementById("rlPass").value=d.rpass||"";
+    document.getElementById("rlResult").innerHTML="";
+    routerModalInstance=new bootstrap.Modal(document.getElementById("routerLoginModal"));routerModalInstance.show();
+}}
+async function connectCustomerRouter(){{
+    const cid=document.getElementById("rlCustId").value;
+    const port=document.getElementById("rlPort").value||"8080";
+    const scheme=document.getElementById("rlScheme").value||"http";
+    const pass=document.getElementById("rlPass").value||"";
+    const btn=document.getElementById("rlConnectBtn");
+    const resBox=document.getElementById("rlResult");
+    btn.disabled=true;btn.innerHTML='সংযোগ সেট হচ্ছে...';
+    resBox.innerHTML="";
+    try{{
+        const fd=new FormData();fd.append("port",port);fd.append("scheme",scheme);fd.append("router_pass",pass);
+        const r=await fetch(`/admin/router-access/connect/${{cid}}`,{{method:"POST",body:fd}});
+        const d=await r.json();
+        if(!d.ok){{resBox.innerHTML=`<div class="alert alert-danger py-2 small">${{d.error||"সমস্যা হয়েছে!"}}</div>`;return;}}
+        if(pass){{try{{await navigator.clipboard.writeText(pass);}}catch(e){{}}}}
+        const card=document.getElementById("cust-card-"+cid);
+        if(card){{card.querySelectorAll("[data-rport]").forEach(el=>{{el.dataset.rport=d.port;el.dataset.rscheme=d.scheme;el.dataset.rpass=pass;}});}}
+        resBox.innerHTML=`<div class="alert alert-success py-2 small">✅ রাউটার প্রস্তুত (${{d.ip}}:${{d.port}})!<div class="mt-2"><a href="${{d.url}}" target="_blank" class="btn btn-sm btn-success fw-bold w-100">এখনই রাউটার খুলুন ➔</a></div></div>`;
+        window.open(d.url,"_blank");
+    }}catch(e){{resBox.innerHTML=`<div class="alert alert-danger py-2 small">নেটওয়ার্ক ত্রুটি!</div>`;}}
+    finally{{btn.disabled=false;btn.innerHTML='<i class="fa-solid fa-up-right-from-square me-1"></i> কানেক্ট ও রাউটার খুলুন';}}
+}}
+async function restoreOltAccess(){{
+    try{{
+        const r=await fetch("/admin/router-access/restore",{{method:"POST",headers:{{"X-Ajax":"1"}}}});
+        const d=await r.json();
+        if(d.ok){{showToast("OLT পোর্ট পুনরায় চালু হয়েছে!",true);const b=document.getElementById("routerActiveBanner");if(b)b.remove();const rbox=document.getElementById("rlResult");if(rbox)rbox.innerHTML='<div class="alert alert-info py-2 small">OLT পোর্ট পুনরায় চালু করা হয়েছে।</div>';}}
+        else{{showToast(d.error||"ব্যর্থ!",false);}}
+    }}catch(e){{showToast("নেটওয়ার্ক ত্রুটি!",false);}}
 }}
 </script></body></html>"""
 
@@ -545,3 +617,45 @@ def sync_mikrotik_users(request: Request):
         return RedirectResponse(url=f"/admin?msg=MikroTik+থেকে+{len(secrets_list)}+টি+পাওয়া+গেছে,+নতুন+{added}+জন+যুক্ত+হয়েছে।", status_code=303)
     except Exception as e:
         return RedirectResponse(url=f"/admin?msg=MikroTik+সিঙ্ক+ব্যর্থ:+{e}", status_code=303)
+
+
+@router.post("/admin/router-access/connect/{cust_id}")
+def router_access_connect(request: Request, cust_id: int, port: int = Form(8080), scheme: str = Form("http"), router_pass: str = Form("")):
+    if not core.is_authenticated(request):
+        return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+    cust = database.get_customer_by_id(cust_id)
+    if not cust:
+        return JSONResponse({"ok": False, "error": "গ্রাহক পাওয়া যায়নি!"})
+    try:
+        database.update_customer_router_info(cust_id, port, scheme, router_pass)
+        api = core.get_mikrotik_conn()
+        try:
+            actives = api.get_active_pppoe_simple()
+        finally:
+            api.close()
+        uname_l = cust["username"].strip().lower()
+        act = next((v for k, v in actives.items() if k.strip().lower() == uname_l), None)
+        if not act or not act.get("address") or act["address"] == "0.0.0.0":
+            return JSONResponse({"ok": False, "error": "গ্রাহক এখন অফলাইন আছেন, তাই রাউটারে ঢোকা যাচ্ছে না!"})
+        url = core.activate_customer_router_forward(cust["username"], act["address"], port, scheme, ttl_seconds=600)
+        return JSONResponse({"ok": True, "url": url, "ip": act["address"], "port": int(port), "scheme": scheme})
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)})
+
+
+@router.post("/admin/router-access/restore")
+@router.get("/admin/router-access/restore")
+def router_access_restore(request: Request):
+    if not core.is_authenticated(request):
+        if request.headers.get("x-ajax") == "1":
+            return JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
+        return RedirectResponse(url="/login")
+    try:
+        core.restore_olt_forward(force=True)
+        if request.headers.get("x-ajax") == "1":
+            return JSONResponse({"ok": True, "msg": "OLT পোর্ট পুনরায় চালু হয়েছে!"})
+        return RedirectResponse(url="/admin/olt?msg=OLT+পোর্ট+পুনরায়+চালু+হয়েছে!", status_code=303)
+    except Exception as e:
+        if request.headers.get("x-ajax") == "1":
+            return JSONResponse({"ok": False, "error": str(e)})
+        return RedirectResponse(url=f"/admin/olt?msg=OLT+রিস্টোর+ব্যর্থ:+{e}", status_code=303)

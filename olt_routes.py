@@ -36,13 +36,20 @@ def olt_dashboard(request: Request, background_tasks: BackgroundTasks, pon_id: s
         if c.get("onu_sn"):
             cust_by_sn[c["onu_sn"].strip().upper()] = c
 
+    try:
+        core.restore_olt_forward(force=False)
+    except Exception:
+        pass
+    ra_state = core.get_router_access_state()
+
     olt_data = {"pon_ports": [], "onus": [], "online": 0, "offline": 0, "total": 0, "line_profiles": [], "service_profiles": [], "vlan_presets": []}
     olt_error = ""
-    try:
-        olt_data = core.get_olt_conn().get_onus(pon_id=None if pon_id == "all" else pon_id)
-        core.OLT_CACHE[pon_id] = {"ts": time.time(), "data": olt_data}
-    except Exception as e:
-        olt_error = str(e)
+    if not ra_state:
+        try:
+            olt_data = core.get_olt_conn().get_onus(pon_id=None if pon_id == "all" else pon_id)
+            core.OLT_CACHE[pon_id] = {"ts": time.time(), "data": olt_data}
+        except Exception as e:
+            olt_error = str(e)
 
     pon_all_cls = "btn-primary" if pon_id == "all" else "btn-outline-primary"
     pon_buttons = f'<a href="/admin/olt?pon_id=all" class="btn btn-sm {pon_all_cls} fw-bold">সব PON</a>'
@@ -135,6 +142,7 @@ def olt_dashboard(request: Request, background_tasks: BackgroundTasks, pon_id: s
     if auto_links_to_save:
         background_tasks.add_task(core.save_auto_links_task, auto_links_to_save)
 
+    ra_warn = f'<div class="alert alert-warning d-flex justify-content-between align-items-center"><span><i class="fa-solid fa-route me-1"></i> কাস্টমার রাউটার <b>{core.h(ra_state.get("username"))}</b> রিমোট অ্যাক্সেসে চালু থাকায় OLT পোর্ট সাময়িকভাবে ওই রাউটারে ফরওয়ার্ড আছে।</span><a href="/admin/router-access/restore" class="btn btn-sm btn-dark fw-bold">OLT পোর্ট চালু করুন</a></div>' if ra_state else ""
     err_html = f'<div class="alert alert-danger"><b>OLT কানেকশন ত্রুটি:</b> {core.h(olt_error)} — <a href="/admin/settings">Settings</a> চেক করুন।</div>' if olt_error else ""
     msg_html = f'<div class="alert alert-success alert-dismissible fade show">{core.h(msg)}<button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>' if msg else ""
 
@@ -144,7 +152,7 @@ def olt_dashboard(request: Request, background_tasks: BackgroundTasks, pon_id: s
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 <style>body{{background:#eef2f6;font-family:'Segoe UI',sans-serif;}}</style>
 </head><body class="p-2 p-md-4"><div class="container-fluid">
-    {core.admin_navbar("olt")} {msg_html} {err_html}
+    {core.admin_navbar("olt")} {msg_html} {ra_warn} {err_html}
     <div class="row g-3 mb-3">
         <div class="col-4"><div class="card p-3 bg-primary text-white border-0"><small>মোট ONU</small><h3 class="fw-bold mb-0">{olt_data['total']}</h3></div></div>
         <div class="col-4"><div class="card p-3 bg-success text-white border-0"><small>অনলাইন</small><h3 class="fw-bold mb-0">{olt_data['online']}</h3></div></div>

@@ -1,11 +1,13 @@
 import html
 import hashlib
+import json
 import secrets
 import datetime
 import logging
 import time
 import threading
 from typing import Optional
+from urllib.parse import urlparse
 from fastapi import Request
 from itsdangerous import URLSafeSerializer, BadSignature
 
@@ -157,10 +159,76 @@ def build_cust_mac_map(customers: list, actives: dict, secrets_list: list) -> di
     return cust_by_mac
 
 
+def get_remote_web_host_port():
+    olt_url = database.get_setting("olt_url", "").strip()
+    if not olt_url:
+        return "", None
+    parsed = urlparse(olt_url if "://" in olt_url else f"https://{olt_url}")
+    return parsed.hostname or "", parsed.port
+
+
+def get_router_access_state(include_expired: bool = False):
+    raw = database.get_setting("router_access_state", "").strip()
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not data.get("username"):
+            return None
+        if not include_expired and float(data.get("expires_at") or 0) <= time.time():
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def activate_customer_router_forward(username: str, target_ip: str, target_port: int = 8080, scheme: str = "http", ttl_seconds: int = 600) -> str:
+    host, ext_port = get_remote_web_host_port()
+    if not host or not ext_port:
+        raise ValueError("Settings-এ OLT Web URL (যেমন https://remote1.dslabbd.com:32248) সেট করা নেই!")
+    api = get_mikrotik_conn()
+    try:
+        api.set_customer_router_forward(target_ip, int(target_port))
+    finally:
+        api.close()
+    sch = "https" if (scheme or "").strip().lower() == "https" else "http"
+    state = {
+        "username": username,
+        "ip": target_ip,
+        "port": int(target_port),
+        "scheme": sch,
+        "url": f"{sch}://{host}:{ext_port}",
+        "expires_at": time.time() + int(ttl_seconds),
+    }
+    database.set_setting("router_access_state", json.dumps(state))
+    return state["url"]
+
+
+def restore_olt_forward(force: bool = False) -> bool:
+    raw = database.get_setting("router_access_state", "").strip()
+    if not raw:
+        if not force:
+            return False
+    elif not force:
+        state = get_router_access_state(include_expired=True)
+        if state and float(state.get("expires_at") or 0) > time.time():
+            return False
+    api = get_mikrotik_conn()
+    try:
+        api.clear_customer_router_forward()
+    finally:
+        api.close()
+    database.set_setting("router_access_state", "")
+    return True
+
+
 def auto_sync_olt_links_task():
     if not database.get_setting("olt_url", "").strip():
         return {"linked": 0}
     try:
+        restore_olt_forward(force=False)
+        if get_router_access_state():
+            return {"linked": 0, "skipped": "router_access_active"}
         customers = database.get_all_customers()
         actives, secrets_list = {}, []
         try:

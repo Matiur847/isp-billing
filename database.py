@@ -169,6 +169,9 @@ def init_db():
             ("olt_pon", "INTEGER DEFAULT 0"),
             ("olt_onuid", "INTEGER DEFAULT 0"),
             ("onu_sn", "TEXT DEFAULT ''"),
+            ("router_port", "INTEGER DEFAULT 8080"),
+            ("router_scheme", "TEXT DEFAULT 'http'"),
+            ("router_pass", "TEXT DEFAULT ''"),
         ]:
             cur.execute(f"ALTER TABLE customers ADD COLUMN IF NOT EXISTS {col} {col_type}")
 
@@ -215,6 +218,9 @@ def init_db():
             ("olt_onuid", "INTEGER DEFAULT 0"),
             ("onu_sn", "TEXT DEFAULT ''"),
             ("created_at", "TEXT"),
+            ("router_port", "INTEGER DEFAULT 8080"),
+            ("router_scheme", "TEXT DEFAULT 'http'"),
+            ("router_pass", "TEXT DEFAULT ''"),
         ]:
             try:
                 cur.execute(f"ALTER TABLE customers ADD COLUMN {col} {col_type}")
@@ -572,6 +578,19 @@ def update_customer_mac(cust_id, mac_address):
     conn = get_db()
     cur = conn.cursor()
     cur.execute(_q("UPDATE customers SET mac_address = ? WHERE id = ?"), ((mac_address or "").strip(), int(cust_id)))
+    conn.commit()
+    conn.close()
+
+
+def update_customer_router_info(cust_id, router_port=8080, router_scheme="http", router_pass=""):
+    port = max(1, min(65535, int(router_port or 8080)))
+    scheme = "https" if (router_scheme or "").strip().lower() == "https" else "http"
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        _q("UPDATE customers SET router_port = ?, router_scheme = ?, router_pass = ? WHERE id = ?"),
+        (port, scheme, (router_pass or "").strip(), int(cust_id))
+    )
     conn.commit()
     conn.close()
 

@@ -408,6 +408,77 @@ class MikrotikAPI(BaseRouterDriver):
                 self.talk(["/ip/firewall/address-list/remove", f"=.id={attrs['.id']}"])
         return ip
 
+    def clear_customer_router_forward(self):
+        res = self.talk(["/ip/firewall/nat/print"])
+        removed = 0
+        for st, attrs in res:
+            if st == "!re" and attrs.get("comment") in ("Customer-Router-Temp", "Customer-Router-Temp-NAT") and attrs.get(".id"):
+                self.talk(["/ip/firewall/nat/remove", f"=.id={attrs['.id']}"])
+                removed += 1
+        return removed
+
+    def set_customer_router_forward(self, target_ip, target_port=8080):
+        self.clear_customer_router_forward()
+        res = self.talk(["/ip/firewall/nat/print"])
+        first_dstnat_id = None
+        in_iface = ""
+        vpn_dst_ip = ""
+        for st, attrs in res:
+            if st != "!re":
+                continue
+            if attrs.get("chain") == "dstnat" and not first_dstnat_id and attrs.get(".id"):
+                first_dstnat_id = attrs[".id"]
+            if attrs.get("comment") == "OLT-Remote-Access":
+                cand = (attrs.get("in-interface") or "").strip()
+                if cand and not cand.startswith("*"):
+                    in_iface = cand
+            if attrs.get("comment") == "Forward to OLT":
+                vpn_dst_ip = (attrs.get("dst-address") or "").strip()
+
+        if not in_iface and not vpn_dst_ip:
+            sres = self.talk(["/interface/sstp-client/print"])
+            for st, attrs in sres:
+                if st == "!re" and attrs.get("disabled", "false") != "true" and attrs.get("name"):
+                    in_iface = attrs["name"]
+                    break
+
+        if not in_iface and not vpn_dst_ip:
+            raise RuntimeError("No active VPN interface or VPN IP found on MikroTik NAT rules")
+
+        dst_words = [
+            "/ip/firewall/nat/add",
+            "=chain=dstnat",
+            "=protocol=tcp",
+            "=dst-port=80",
+            "=action=dst-nat",
+            f"=to-addresses={target_ip}",
+            f"=to-ports={int(target_port)}",
+            "=comment=Customer-Router-Temp",
+        ]
+        if in_iface:
+            dst_words.append(f"=in-interface={in_iface}")
+        else:
+            dst_words.append(f"=dst-address={vpn_dst_ip}")
+        if first_dstnat_id:
+            dst_words.append(f"=place-before={first_dstnat_id}")
+
+        add_res = self.talk(dst_words)
+        for st, attrs in add_res:
+            if st in ("!trap", "!fatal"):
+                raise RuntimeError(f"Failed to set DST-NAT: {attrs.get('message', st)}")
+
+        src_res = self.talk([
+            "/ip/firewall/nat/add",
+            "=chain=srcnat",
+            f"=dst-address={target_ip}",
+            "=action=masquerade",
+            "=comment=Customer-Router-Temp-NAT",
+        ])
+        for st, attrs in src_res:
+            if st in ("!trap", "!fatal"):
+                raise RuntimeError(f"Failed to set SRC-NAT: {attrs.get('message', st)}")
+        return True
+
 
 class MikrotikSSLAPI(MikrotikAPI):
     def __init__(self, host, port=8729, user="admin", password=""):
