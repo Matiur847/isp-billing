@@ -693,6 +693,11 @@ _RPROXY_SHIM = """<script>
 
 
 @router.api_route("/rproxy", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+async def router_reverse_proxy_noslash():
+    return RedirectResponse(url="/rproxy/", status_code=302)
+
+
+@router.api_route("/rproxy/", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
 @router.api_route("/rproxy/{rest:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
 async def router_reverse_proxy(request: Request, rest: str = ""):
     if not core.is_authenticated(request):
@@ -704,17 +709,16 @@ async def router_reverse_proxy(request: Request, rest: str = ""):
             status_code=400,
         )
 
-    base = ra_state["url"].rstrip("/")
-    path_part = f"/{rest}" if rest else "/"
-    target_url = f"{base}{path_part}"
-    if request.url.query:
-        target_url += f"?{request.url.query}"
-
+    ext_host, ext_port = core.get_remote_web_host_port()
     t_ip = ra_state["ip"]
     t_port = int(ra_state.get("port") or 8080)
     t_scheme = ra_state.get("scheme") or "http"
     host_hdr = f"{t_ip}:{t_port}" if t_port not in (80, 443) else t_ip
     origin_hdr = f"{t_scheme}://{host_hdr}"
+
+    path_part = f"/{rest}" if rest else "/"
+    cur_scheme = t_scheme
+    cur_path = path_part + (f"?{request.url.query}" if request.url.query else "")
 
     fwd_headers = {"Host": host_hdr, "Origin": origin_hdr, "Referer": f"{origin_hdr}{path_part}"}
     for hk in ("accept", "accept-language", "content-type", "authorization", "user-agent", "x-requested-with"):
@@ -723,24 +727,79 @@ async def router_reverse_proxy(request: Request, rest: str = ""):
     fwd_cookies = {k: v for k, v in request.cookies.items() if k != core.COOKIE_NAME}
 
     body = await request.body()
-    try:
-        upstream = requests.request(
-            method=request.method,
-            url=target_url,
-            headers=fwd_headers,
-            cookies=fwd_cookies,
-            data=body if body else None,
-            timeout=15,
-            verify=False,
-            allow_redirects=False,
-        )
-    except Exception as e:
-        return HTMLResponse(
-            f'<html><body style="font-family:sans-serif;padding:30px;"><h3>রাউটারে সংযোগ হয়নি</h3><p>{core.h(str(e))}</p><p class="small">কাস্টমারের রাউটারে Remote Management ({t_port}) চালু আছে কি না দেখুন।</p><a href="/admin">ফিরে যান</a></body></html>',
-            status_code=502,
-        )
+    upstream = None
+    visited_hops = set()
+    req_method = request.method
+    req_data = body if body else None
 
-    resp_headers = {}
+    for _hop in range(4):
+        target_url = f"{cur_scheme}://{ext_host}:{ext_port}{cur_path}"
+        hop_key = (req_method, target_url)
+        visited_hops.add(hop_key)
+        try:
+            upstream = requests.request(
+                method=req_method,
+                url=target_url,
+                headers=fwd_headers,
+                cookies=fwd_cookies,
+                data=req_data,
+                timeout=15,
+                verify=False,
+                allow_redirects=False,
+            )
+        except Exception as e:
+            return HTMLResponse(
+                f'<html><body style="font-family:sans-serif;padding:30px;"><h3>রাউটারে সংযোগ হয়নি</h3><p>{core.h(str(e))}</p><p class="small">কাস্টমারের রাউটারে Remote Management ({t_port}) চালু আছে কি না দেখুন।</p><a href="/admin">ফিরে যান</a></body></html>',
+                status_code=502,
+            )
+
+        if upstream.status_code not in (301, 302, 303, 307, 308):
+            break
+
+        loc = (upstream.headers.get("location") or "").strip()
+        if not loc:
+            return HTMLResponse(
+                f'<html><body style="font-family:sans-serif;padding:30px;"><h3>রাউটার থেকে খালি রিডাইরেক্ট ({upstream.status_code})</h3><p>URL: <code>{core.h(target_url)}</code></p><p>সম্ভবত রাউটারের পোর্ট ({t_port}) বা প্রোটোকল ({cur_scheme.upper()}) পরিবর্তন করতে হবে (যেমন Port 80 বা 443 + HTTPS)।</p><a href="/admin">ড্যাশবোর্ডে ফিরে যান</a></body></html>',
+                status_code=502,
+            )
+
+        parsed_loc = urlparse(loc)
+        next_scheme = parsed_loc.scheme.lower() if parsed_loc.scheme else cur_scheme
+        if parsed_loc.scheme and parsed_loc.port and parsed_loc.port != t_port and parsed_loc.hostname in (t_ip, ext_host, "192.168.0.1", "192.168.1.1"):
+            return HTMLResponse(
+                f'<html><body style="font-family:sans-serif;padding:30px;"><h3>রাউটার অন্য পোর্টে রিডাইরেক্ট করেছে</h3><p>রাউটার পাঠাচ্ছে: <code>{core.h(loc)}</code></p><p>ড্যাশবোর্ডে গিয়ে এই গ্রাহকের <b>Router</b> মেনুতে Port <b>{parsed_loc.port}</b> এবং Protocol <b>{core.h(next_scheme.upper())}</b> সিলেক্ট করে আবার চেষ্টা করুন।</p><a href="/admin">ড্যাশবোর্ডে ফিরে যান</a></body></html>',
+                status_code=502,
+            )
+
+        if not parsed_loc.scheme and loc.startswith("/"):
+            next_path = loc
+        elif parsed_loc.hostname in (t_ip, ext_host, "192.168.0.1", "192.168.1.1", "tplinkwifi.net", "tendawifi.com"):
+            p = parsed_loc.path or "/"
+            next_path = (p if p.startswith("/") else "/" + p) + (f"?{parsed_loc.query}" if parsed_loc.query else "")
+        else:
+            break
+
+        next_url = f"{next_scheme}://{ext_host}:{ext_port}{next_path}"
+        if (req_method if upstream.status_code in (307, 308) else "GET", next_url) in visited_hops:
+            if next_scheme == "http" and cur_scheme == "http":
+                # Some routers require https on the same forwarded port
+                cur_scheme = "https"
+                cur_path = next_path
+                continue
+            return HTMLResponse(
+                f'<html><body style="font-family:sans-serif;padding:30px;"><h3>রাউটার নিজেই রিডাইরেক্ট লুপ তৈরি করেছে ({upstream.status_code})</h3><p>Location: <code>{core.h(loc)}</code></p><p>ড্যাশবোর্ডের <b>Router</b> মেনু থেকে Port <b>80</b> বা <b>443 (HTTPS)</b> দিয়ে চেষ্টা করুন।</p><a href="/admin">ড্যাশবোর্ডে ফিরে যান</a></body></html>',
+                status_code=502,
+            )
+
+        for ck, cv in upstream.cookies.items():
+            fwd_cookies[ck] = cv
+        cur_scheme = next_scheme
+        cur_path = next_path
+        if upstream.status_code in (301, 302, 303):
+            req_method = "GET"
+            req_data = None
+
+    resp_headers = {"X-Proxy-Source": "rproxy"}
     for k, v in upstream.headers.items():
         kl = k.lower()
         if kl in ("content-length", "transfer-encoding", "content-encoding", "connection", "set-cookie", "strict-transport-security", "content-security-policy", "x-frame-options"):

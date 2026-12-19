@@ -233,7 +233,9 @@ def probe_customer_router(direct_url: str, target_ip: str, target_port: int):
             verify=False,
             allow_redirects=False,
         )
-        return True, f"HTTP {resp.status_code}"
+        loc = resp.headers.get("location", "")
+        msg = f"HTTP {resp.status_code}" + (f" -> {loc}" if loc else "")
+        return True, msg
     except Exception as e:
         return False, str(e)
 
