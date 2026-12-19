@@ -240,6 +240,139 @@ def probe_customer_router(direct_url: str, target_ip: str, target_port: int):
         return False, str(e)
 
 
+def switch_customer_router_port(ra_state: dict, new_port: int, new_scheme: str) -> dict:
+    host, ext_port = get_remote_web_host_port()
+    if not host or not ext_port:
+        raise ValueError("Settings-এ OLT Web URL সেট করা নেই!")
+    api = get_mikrotik_conn()
+    try:
+        if not api.update_customer_router_port(int(new_port)):
+            api.set_customer_router_forward(ra_state["ip"], int(new_port))
+    finally:
+        api.close()
+    sch = "https" if (new_scheme or "").strip().lower() == "https" else "http"
+    updated = dict(ra_state)
+    updated["port"] = int(new_port)
+    updated["scheme"] = sch
+    updated["url"] = f"{sch}://{host}:{ext_port}"
+    database.set_setting("router_access_state", json.dumps(updated))
+    if updated.get("cust_id"):
+        cust = database.get_customer_by_id(updated["cust_id"])
+        if cust:
+            database.update_customer_router_info(cust["id"], int(new_port), sch, cust.get("router_pass") or "")
+    return updated
+
+
+def auto_connect_customer_router(cust: dict, ttl_seconds: int = 600) -> dict:
+    host, ext_port = get_remote_web_host_port()
+    if not host or not ext_port:
+        raise ValueError("Settings-এ OLT Web URL সেট করা নেই!")
+
+    api = get_mikrotik_conn()
+    found_port = None
+    found_scheme = None
+    last_err = ""
+    try:
+        actives = api.get_active_pppoe_simple()
+        uname_l = (cust.get("username") or "").strip().lower()
+        act = next((v for k, v in actives.items() if k.strip().lower() == uname_l), None)
+        if not act or not act.get("address") or act["address"] == "0.0.0.0":
+            raise ValueError("গ্রাহক এখন অফলাইন আছেন, তাই রাউটারে ঢোকা যাচ্ছে না!")
+        target_ip = act["address"]
+
+        saved_port = int(cust.get("router_port") or 8080)
+        saved_scheme = "https" if (cust.get("router_scheme") or "http").strip().lower() == "https" else "http"
+
+        base_candidates = [
+            (saved_port, saved_scheme),
+            (80, "http"),
+            (443, "https"),
+            (8080, "http"),
+            (8080, "https"),
+            (8081, "http"),
+            (8443, "https"),
+            (8888, "http"),
+            (8000, "http"),
+            (9090, "http"),
+        ]
+        queue = []
+        for item in base_candidates:
+            if item not in queue:
+                queue.append(item)
+
+        rule_id = api.set_customer_router_forward(target_ip, queue[0][0])
+        current_nat_port = queue[0][0]
+        tried = set()
+
+        while queue:
+            port, scheme = queue.pop(0)
+            if (port, scheme) in tried:
+                continue
+            tried.add((port, scheme))
+
+            if port != current_nat_port:
+                api.update_customer_router_port(port, rule_id=rule_id)
+                current_nat_port = port
+
+            host_hdr = f"{target_ip}:{port}" if port not in (80, 443) else target_ip
+            probe_url = f"{scheme}://{host}:{ext_port}/"
+            try:
+                resp = requests.get(
+                    probe_url,
+                    headers={"Host": host_hdr, "User-Agent": "Mozilla/5.0"},
+                    timeout=2.2,
+                    verify=False,
+                    allow_redirects=False,
+                )
+            except requests.exceptions.SSLError as e:
+                last_err = str(e)
+                continue
+            except requests.exceptions.RequestException as e:
+                last_err = str(e)
+                if scheme == "http" and (port, "https") not in tried and "RemoteDisconnected" in str(e):
+                    queue.insert(0, (port, "https"))
+                continue
+
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = (resp.headers.get("location") or "").strip()
+                parsed = urlparse(loc)
+                redir_scheme = (parsed.scheme or scheme).lower()
+                redir_port = parsed.port or (443 if redir_scheme == "https" else (80 if parsed.scheme else port))
+                if (parsed.scheme or parsed.port) and (redir_port != port or redir_scheme != scheme):
+                    if (redir_port, redir_scheme) not in tried:
+                        queue.insert(0, (redir_port, redir_scheme))
+                        continue
+                found_port, found_scheme = port, scheme
+                break
+
+            if resp.status_code == 400 and scheme == "http":
+                if (port, "https") not in tried:
+                    queue.insert(0, (port, "https"))
+                continue
+
+            if resp.status_code < 500:
+                found_port, found_scheme = port, scheme
+                break
+    finally:
+        api.close()
+
+    if not found_port:
+        raise RuntimeError(f"রাউটারের কোনো পোর্টে (80/443/8080/8443/8888) সাড়া পাওয়া যায়নি ({last_err or 'No response'})। কাস্টমারের রাউটারে Remote Management চালু আছে কি না দেখুন।")
+
+    database.update_customer_router_info(cust["id"], found_port, found_scheme, cust.get("router_pass") or "")
+    state = {
+        "cust_id": cust["id"],
+        "username": cust["username"],
+        "ip": target_ip,
+        "port": int(found_port),
+        "scheme": found_scheme,
+        "url": f"{found_scheme}://{host}:{ext_port}",
+        "expires_at": time.time() + int(ttl_seconds),
+    }
+    database.set_setting("router_access_state", json.dumps(state))
+    return state
+
+
 def auto_sync_olt_links_task():
     if not database.get_setting("olt_url", "").strip():
         return {"linked": 0}

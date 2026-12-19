@@ -463,9 +463,12 @@ class MikrotikAPI(BaseRouterDriver):
             dst_words.append(f"=place-before={first_dstnat_id}")
 
         add_res = self.talk(dst_words)
+        created_id = None
         for st, attrs in add_res:
             if st in ("!trap", "!fatal"):
                 raise RuntimeError(f"Failed to set DST-NAT: {attrs.get('message', st)}")
+            if st == "!done" and attrs.get("ret"):
+                created_id = attrs["ret"]
 
         src_res = self.talk([
             "/ip/firewall/nat/add",
@@ -477,6 +480,19 @@ class MikrotikAPI(BaseRouterDriver):
         for st, attrs in src_res:
             if st in ("!trap", "!fatal"):
                 raise RuntimeError(f"Failed to set SRC-NAT: {attrs.get('message', st)}")
+        return created_id or True
+
+    def update_customer_router_port(self, target_port, rule_id=None):
+        rid = rule_id if isinstance(rule_id, str) and rule_id.startswith("*") else None
+        if not rid:
+            res = self.talk(["/ip/firewall/nat/print", "?comment=Customer-Router-Temp"])
+            rid = next((attrs.get(".id") for st, attrs in res if st == "!re" and attrs.get(".id")), None)
+        if not rid:
+            return False
+        res = self.talk(["/ip/firewall/nat/set", f"=.id={rid}", f"=to-ports={int(target_port)}"])
+        for st, attrs in res:
+            if st in ("!trap", "!fatal"):
+                raise RuntimeError(f"Failed to update DST-NAT port: {attrs.get('message', st)}")
         return True
 
 

@@ -107,7 +107,7 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
         r_scheme = (c.get("router_scheme") or "http").strip().lower()
         r_pass = c.get("router_pass") or ""
         if is_online:
-            online_badge = f'<span class="badge bg-success-subtle text-success border border-success-subtle rounded-pill px-2">● Online</span> <span class="text-secondary small fw-bold">{core.h(uptime)}</span> <button type="button" class="btn btn-link btn-sm p-0 ms-1 text-decoration-none badge bg-info-subtle text-primary border border-info-subtle" data-username="{core.h(uname)}" data-name="{core.h(c["name"] or uname)}" onclick="openLiveSpeedBtn(this)"><i class="fa-solid fa-chart-line"></i> Live</button> <button type="button" class="btn btn-link btn-sm p-0 ms-1 text-decoration-none badge bg-dark-subtle text-dark border border-secondary-subtle" data-id="{c["id"]}" data-username="{core.h(uname)}" data-name="{core.h(c["name"] or uname)}" data-ip="{core.h(ip)}" data-rport="{r_port}" data-rscheme="{core.h(r_scheme)}" data-rpass="{core.h(r_pass)}" onclick="openRouterModal(this)"><i class="fa-solid fa-router"></i><i class="fa-solid fa-globe me-1"></i>Router</button>'
+            online_badge = f'<span class="badge bg-success-subtle text-success border border-success-subtle rounded-pill px-2">● Online</span> <span class="text-secondary small fw-bold">{core.h(uptime)}</span> <button type="button" class="btn btn-link btn-sm p-0 ms-1 text-decoration-none badge bg-info-subtle text-primary border border-info-subtle" data-username="{core.h(uname)}" data-name="{core.h(c["name"] or uname)}" onclick="openLiveSpeedBtn(this)"><i class="fa-solid fa-chart-line"></i> Live</button> <a href="/admin/router-access/open/{c["id"]}" target="_blank" class="btn btn-link btn-sm p-0 ms-1 text-decoration-none badge bg-dark-subtle text-dark border border-secondary-subtle"><i class="fa-solid fa-globe me-1"></i>Router</a>'
         else:
             ago = core.format_offline_ago(router_now, sec.get("last_logged_out", ""))
             ago_html = f' <span class="text-danger small fw-bold">• {core.h(ago)}</span>' if ago else ""
@@ -345,7 +345,7 @@ function openActionDrawer(btn){{
     document.getElementById("actionModalTitle").innerText="Customer: #"+(parseInt(d.id)+40500)+" ("+d.name+")";
     const suspendLabel=d.status==="active"?'<i class="fa-solid fa-circle-pause"></i> Suspend':'<i class="fa-solid fa-circle-play"></i> Activate';
     const macBtn=d.bound?`<button onclick="runAjaxAction('/admin/bind-mac/${{d.id}}?unbind=1','bind',${{d.id}})" class="btn btn-outline-dark w-100 action-btn"><i class="fa-solid fa-lock-open"></i> Unbind MAC</button>`:(d.mac?`<button onclick="runAjaxAction('/admin/bind-mac/${{d.id}}?mac=${{encodeURIComponent(d.mac)}}','bind',${{d.id}})" class="btn btn-outline-dark w-100 action-btn"><i class="fa-solid fa-lock"></i> Bind MAC</button>`:`<button disabled class="btn btn-outline-secondary w-100 action-btn"><i class="fa-solid fa-lock"></i> Offline</button>`);
-    const routerBtn=d.ip?`<div class="col-6"><button onclick="actionModalInstance.hide();openRouterModal(this)" data-id="${{d.id}}" data-username="${{d.username}}" data-name="${{d.name}}" data-ip="${{d.ip}}" data-rport="${{d.rport||'8080'}}" data-rscheme="${{d.rscheme||'http'}}" data-rpass="${{d.rpass||''}}" class="btn btn-outline-dark w-100 action-btn"><i class="fa-solid fa-globe"></i> Router</button></div>`:'';
+    const routerBtn=d.ip?`<div class="col-6"><a href="/admin/router-access/open/${{d.id}}" target="_blank" onclick="if(actionModalInstance)actionModalInstance.hide()" class="btn btn-outline-dark w-100 action-btn"><i class="fa-solid fa-globe"></i> Router</a></div>`:'';
     const onuBtn=(parseInt(d.pon)>0&&parseInt(d.onuid)>0)?`<div class="col-6"><button onclick="actionModalInstance.hide();openOpticalModal(${{d.pon}},${{d.onuid}},'${{d.sn}}')" class="btn btn-outline-dark w-100 action-btn"><i class="fa-solid fa-signal text-info"></i> ONU Power</button></div>`:'';
     document.getElementById("actionButtonsGrid").innerHTML=`
         <div class="col-6"><a href="/admin?edit_id=${{d.id}}" class="btn btn-outline-primary w-100 action-btn"><i class="fa-solid fa-pen-to-square"></i> Edit</a></div>
@@ -622,6 +622,62 @@ def sync_mikrotik_users(request: Request):
         return RedirectResponse(url=f"/admin?msg=MikroTik+সিঙ্ক+ব্যর্থ:+{e}", status_code=303)
 
 
+@router.get("/admin/router-access/open/{cust_id}")
+def router_access_open_auto(request: Request, cust_id: int):
+    if not core.is_authenticated(request):
+        return RedirectResponse(url="/login")
+    cust = database.get_customer_by_id(cust_id)
+    if not cust:
+        return HTMLResponse("<h3>গ্রাহক পাওয়া যায়নি!</h3><a href='/admin'>ড্যাশবোর্ডে ফিরে যান</a>", status_code=404)
+    try:
+        core.auto_connect_customer_router(cust, ttl_seconds=600)
+        return RedirectResponse(url="/rproxy/", status_code=302)
+    except Exception as e:
+        dname = core.h(cust.get("name") or cust["username"])
+        return HTMLResponse(
+            f"""<!DOCTYPE html><html lang="bn"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>রাউটার সংযোগ</title><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet"></head>
+            <body class="bg-light p-3 p-md-5"><div class="container" style="max-width:480px;"><div class="card border-0 shadow-sm p-4">
+            <h5 class="fw-bold text-danger mb-2">রাউটারে ঢোকা যায়নি ({dname})</h5>
+            <p class="small text-secondary mb-3">{core.h(str(e))}</p>
+            <form method="POST" action="/admin/router-access/open-custom/{cust_id}" class="border-top pt-3">
+                <p class="small fw-bold mb-2">অস্বাভাবিক কোনো কাস্টম পোর্ট থাকলে নিচে দিয়ে চেষ্টা করুন:</p>
+                <div class="row g-2 mb-2">
+                    <div class="col-6"><input type="number" name="port" class="form-control" placeholder="Port (যেমন 8080)" value="{int(cust.get('router_port') or 8080)}" required></div>
+                    <div class="col-6"><select name="scheme" class="form-select"><option value="http">HTTP</option><option value="https">HTTPS</option></select></div>
+                </div>
+                <button type="submit" class="btn btn-primary w-100 fw-bold mb-2">কাস্টম পোর্টে চেষ্টা করুন</button>
+            </form>
+            <a href="/admin" class="btn btn-outline-secondary w-100">ড্যাশবোর্ডে ফিরে যান</a>
+            </div></div></body></html>""",
+            status_code=502,
+        )
+
+
+@router.post("/admin/router-access/open-custom/{cust_id}")
+def router_access_open_custom(request: Request, cust_id: int, port: int = Form(8080), scheme: str = Form("http")):
+    if not core.is_authenticated(request):
+        return RedirectResponse(url="/login")
+    cust = database.get_customer_by_id(cust_id)
+    if not cust:
+        return RedirectResponse(url="/admin", status_code=303)
+    try:
+        api = core.get_mikrotik_conn()
+        try:
+            actives = api.get_active_pppoe_simple()
+        finally:
+            api.close()
+        uname_l = cust["username"].strip().lower()
+        act = next((v for k, v in actives.items() if k.strip().lower() == uname_l), None)
+        if not act or not act.get("address") or act["address"] == "0.0.0.0":
+            raise ValueError("গ্রাহক এখন অফলাইন আছেন!")
+        database.update_customer_router_info(cust_id, port, scheme, cust.get("router_pass") or "")
+        core.activate_customer_router_forward(cust["username"], act["address"], port, scheme, ttl_seconds=600)
+        return RedirectResponse(url="/rproxy/", status_code=302)
+    except Exception as e:
+        return HTMLResponse(f"<div style='padding:24px;font-family:sans-serif;'><h4>সংযোগ ব্যর্থ</h4><p>{core.h(str(e))}</p><a href='/admin'>ফিরে যান</a></div>", status_code=502)
+
+
 @router.post("/admin/router-access/connect/{cust_id}")
 def router_access_connect(request: Request, cust_id: int, port: int = Form(8080), scheme: str = Form("http"), router_pass: str = Form("")):
     if not core.is_authenticated(request):
@@ -765,11 +821,25 @@ async def router_reverse_proxy(request: Request, rest: str = ""):
 
         parsed_loc = urlparse(loc)
         next_scheme = parsed_loc.scheme.lower() if parsed_loc.scheme else cur_scheme
-        if parsed_loc.scheme and parsed_loc.port and parsed_loc.port != t_port and parsed_loc.hostname in (t_ip, ext_host, "192.168.0.1", "192.168.1.1"):
-            return HTMLResponse(
-                f'<html><body style="font-family:sans-serif;padding:30px;"><h3>রাউটার অন্য পোর্টে রিডাইরেক্ট করেছে</h3><p>রাউটার পাঠাচ্ছে: <code>{core.h(loc)}</code></p><p>ড্যাশবোর্ডে গিয়ে এই গ্রাহকের <b>Router</b> মেনুতে Port <b>{parsed_loc.port}</b> এবং Protocol <b>{core.h(next_scheme.upper())}</b> সিলেক্ট করে আবার চেষ্টা করুন।</p><a href="/admin">ড্যাশবোর্ডে ফিরে যান</a></body></html>',
-                status_code=502,
-            )
+        next_port = parsed_loc.port or (443 if (parsed_loc.scheme and next_scheme == "https") else (80 if parsed_loc.scheme else t_port))
+        if (parsed_loc.scheme or parsed_loc.port) and (next_port != t_port or next_scheme != cur_scheme) and parsed_loc.hostname in (t_ip, ext_host, "192.168.0.1", "192.168.1.1"):
+            ra_state = core.switch_customer_router_port(ra_state, next_port, next_scheme)
+            t_port = int(ra_state["port"])
+            t_scheme = ra_state["scheme"]
+            host_hdr = f"{t_ip}:{t_port}" if t_port not in (80, 443) else t_ip
+            origin_hdr = f"{t_scheme}://{host_hdr}"
+            fwd_headers["Host"] = host_hdr
+            fwd_headers["Origin"] = origin_hdr
+            fwd_headers["Referer"] = f"{origin_hdr}{path_part}"
+            p = parsed_loc.path or "/"
+            cur_scheme = next_scheme
+            cur_path = (p if p.startswith("/") else "/" + p) + (f"?{parsed_loc.query}" if parsed_loc.query else "")
+            for ck, cv in upstream.cookies.items():
+                fwd_cookies[ck] = cv
+            if upstream.status_code in (301, 302, 303):
+                req_method = "GET"
+                req_data = None
+            continue
 
         if not parsed_loc.scheme and loc.startswith("/"):
             next_path = loc
