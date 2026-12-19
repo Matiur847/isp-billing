@@ -8,6 +8,7 @@ import time
 import threading
 from typing import Optional
 from urllib.parse import urlparse
+import requests
 from fastapi import Request
 from itsdangerous import URLSafeSerializer, BadSignature
 
@@ -220,6 +221,21 @@ def restore_olt_forward(force: bool = False) -> bool:
         api.close()
     database.set_setting("router_access_state", "")
     return True
+
+
+def probe_customer_router(direct_url: str, target_ip: str, target_port: int):
+    host_hdr = f"{target_ip}:{int(target_port)}" if int(target_port) not in (80, 443) else target_ip
+    try:
+        resp = requests.get(
+            direct_url,
+            headers={"Host": host_hdr, "User-Agent": "Mozilla/5.0"},
+            timeout=5,
+            verify=False,
+            allow_redirects=False,
+        )
+        return True, f"HTTP {resp.status_code}"
+    except Exception as e:
+        return False, str(e)
 
 
 def auto_sync_olt_links_task():

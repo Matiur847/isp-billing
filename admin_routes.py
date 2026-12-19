@@ -1,8 +1,11 @@
+import re
 import time
 import datetime
 from typing import Optional
+from urllib.parse import urlparse
+import requests
 from fastapi import APIRouter, Request, Form, BackgroundTasks
-from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, Response
 
 import database
 import core
@@ -192,7 +195,7 @@ def admin_dashboard(request: Request, background_tasks: BackgroundTasks, edit_id
     ra_banner = ""
     if ra_state:
         rem_min = max(1, int((float(ra_state.get("expires_at", 0)) - time.time() + 59) // 60))
-        ra_banner = f'<div id="routerActiveBanner" class="alert alert-warning d-flex flex-wrap justify-content-between align-items-center gap-2 py-2"><div><i class="fa-solid fa-route me-1"></i> কাস্টমার রাউটার <b>{core.h(ra_state.get("username"))}</b> ({core.h(ra_state.get("ip"))}:{ra_state.get("port")}) এখন পোর্ট ফরওয়ার্ডে চালু আছে (~{rem_min} মিনিট বাকি)।</div><div class="d-flex gap-2"><a href="{core.h(ra_state.get("url"))}" target="_blank" class="btn btn-sm btn-primary fw-bold">রাউটার খুলুন</a><button type="button" class="btn btn-sm btn-dark fw-bold" onclick="restoreOltAccess()">OLT-তে ফিরে যান</button></div></div>'
+        ra_banner = f'<div id="routerActiveBanner" class="alert alert-warning d-flex flex-wrap justify-content-between align-items-center gap-2 py-2"><div><i class="fa-solid fa-route me-1"></i> কাস্টমার রাউটার <b>{core.h(ra_state.get("username"))}</b> ({core.h(ra_state.get("ip"))}:{ra_state.get("port")}) এখন পোর্ট ফরওয়ার্ডে চালু আছে (~{rem_min} মিনিট বাকি)।</div><div class="d-flex gap-2"><a href="/rproxy/" target="_blank" class="btn btn-sm btn-primary fw-bold">রাউটার খুলুন</a><button type="button" class="btn btn-sm btn-dark fw-bold" onclick="restoreOltAccess()">OLT-তে ফিরে যান</button></div></div>'
 
     return f"""<!DOCTYPE html><html lang="bn"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{company} - Admin Dashboard</title>
@@ -414,8 +417,8 @@ async function connectCustomerRouter(){{
         if(pass){{try{{await navigator.clipboard.writeText(pass);}}catch(e){{}}}}
         const card=document.getElementById("cust-card-"+cid);
         if(card){{card.querySelectorAll("[data-rport]").forEach(el=>{{el.dataset.rport=d.port;el.dataset.rscheme=d.scheme;el.dataset.rpass=pass;}});}}
-        resBox.innerHTML=`<div class="alert alert-success py-2 small">✅ রাউটার প্রস্তুত (${{d.ip}}:${{d.port}})!<div class="mt-2"><a href="${{d.url}}" target="_blank" class="btn btn-sm btn-success fw-bold w-100">এখনই রাউটার খুলুন ➔</a></div></div>`;
-        window.open(d.url,"_blank");
+        resBox.innerHTML=`<div class="alert ${{d.probe_ok?"alert-success":"alert-warning"}} py-2 small">${{d.probe_ok?"✅ রাউটার প্রস্তুত":"⚠️ NAT সেট হয়েছে, তবে রাউটার রেসপন্স করেনি"}} (${{d.ip}}:${{d.port}}) — ${{d.probe_msg||""}}<div class="mt-2 d-flex gap-2"><a href="${{d.proxy_url}}" target="_blank" class="btn btn-sm btn-success fw-bold flex-fill">রাউটার খুলুন (Mobile/HTTPS) ➔</a><a href="${{d.direct_url}}" target="_blank" class="btn btn-sm btn-outline-secondary fw-bold">Direct</a></div></div>`;
+        if(d.probe_ok)window.open(d.proxy_url,"_blank");
     }}catch(e){{resBox.innerHTML=`<div class="alert alert-danger py-2 small">নেটওয়ার্ক ত্রুটি!</div>`;}}
     finally{{btn.disabled=false;btn.innerHTML='<i class="fa-solid fa-up-right-from-square me-1"></i> কানেক্ট ও রাউটার খুলুন';}}
 }}
@@ -638,9 +641,140 @@ def router_access_connect(request: Request, cust_id: int, port: int = Form(8080)
         if not act or not act.get("address") or act["address"] == "0.0.0.0":
             return JSONResponse({"ok": False, "error": "গ্রাহক এখন অফলাইন আছেন, তাই রাউটারে ঢোকা যাচ্ছে না!"})
         url = core.activate_customer_router_forward(cust["username"], act["address"], port, scheme, ttl_seconds=600)
-        return JSONResponse({"ok": True, "url": url, "ip": act["address"], "port": int(port), "scheme": scheme})
+        probe_ok, probe_msg = core.probe_customer_router(url, act["address"], port)
+        return JSONResponse({
+            "ok": True,
+            "url": "/rproxy/",
+            "proxy_url": "/rproxy/",
+            "direct_url": url,
+            "probe_ok": probe_ok,
+            "probe_msg": probe_msg,
+            "ip": act["address"],
+            "port": int(port),
+            "scheme": scheme,
+        })
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)})
+
+
+def _rewrite_proxy_location(loc: str, ra_state: dict) -> str:
+    loc = (loc or "").strip()
+    if not loc:
+        return "/rproxy/"
+    if loc.startswith("/rproxy"):
+        return loc
+    if loc.startswith("/"):
+        return "/rproxy" + loc
+    parsed = urlparse(loc)
+    ext_host, _ = core.get_remote_web_host_port()
+    if parsed.hostname in (ra_state.get("ip"), ext_host, "192.168.0.1", "192.168.1.1", "tplinkwifi.net", "tendawifi.com"):
+        path = parsed.path or "/"
+        q = f"?{parsed.query}" if parsed.query else ""
+        return "/rproxy" + (path if path.startswith("/") else "/" + path) + q
+    return loc
+
+
+_RPROXY_SHIM = """<script>
+(function(){
+  function px(u){
+    if(typeof u!=="string")return u;
+    if(u.startsWith("/rproxy/")||u==="/rproxy")return u;
+    if(u.startsWith("//"))return u;
+    if(u.startsWith("/"))return "/rproxy"+u;
+    try{var p=new URL(u,location.href);if(p.origin===location.origin&&!p.pathname.startsWith("/rproxy")){return "/rproxy"+p.pathname+p.search+p.hash;}}catch(e){}
+    return u;
+  }
+  var of=window.fetch;
+  if(of){window.fetch=function(i,init){if(typeof i==="string")i=px(i);else if(i&&i.url)i=new Request(px(i.url),i);return of.call(this,i,init);};}
+  var xo=XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open=function(m,u){var a=[].slice.call(arguments);a[1]=px(u);return xo.apply(this,a);};
+})();
+</script>"""
+
+
+@router.api_route("/rproxy", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+@router.api_route("/rproxy/{rest:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
+async def router_reverse_proxy(request: Request, rest: str = ""):
+    if not core.is_authenticated(request):
+        return RedirectResponse(url="/login")
+    ra_state = core.get_router_access_state()
+    if not ra_state:
+        return HTMLResponse(
+            '<html><body style="font-family:sans-serif;padding:30px;text-align:center;"><h3>রাউটার সেশন শেষ হয়েছে!</h3><p>অ্যাডমিন ড্যাশবোর্ড থেকে আবার <b>Router</b> বাটনে ক্লিক করুন।</p><a href="/admin">ড্যাশবোর্ডে ফিরে যান</a></body></html>',
+            status_code=400,
+        )
+
+    base = ra_state["url"].rstrip("/")
+    path_part = f"/{rest}" if rest else "/"
+    target_url = f"{base}{path_part}"
+    if request.url.query:
+        target_url += f"?{request.url.query}"
+
+    t_ip = ra_state["ip"]
+    t_port = int(ra_state.get("port") or 8080)
+    t_scheme = ra_state.get("scheme") or "http"
+    host_hdr = f"{t_ip}:{t_port}" if t_port not in (80, 443) else t_ip
+    origin_hdr = f"{t_scheme}://{host_hdr}"
+
+    fwd_headers = {"Host": host_hdr, "Origin": origin_hdr, "Referer": f"{origin_hdr}{path_part}"}
+    for hk in ("accept", "accept-language", "content-type", "authorization", "user-agent", "x-requested-with"):
+        if hk in request.headers:
+            fwd_headers[hk] = request.headers[hk]
+    fwd_cookies = {k: v for k, v in request.cookies.items() if k != core.COOKIE_NAME}
+
+    body = await request.body()
+    try:
+        upstream = requests.request(
+            method=request.method,
+            url=target_url,
+            headers=fwd_headers,
+            cookies=fwd_cookies,
+            data=body if body else None,
+            timeout=15,
+            verify=False,
+            allow_redirects=False,
+        )
+    except Exception as e:
+        return HTMLResponse(
+            f'<html><body style="font-family:sans-serif;padding:30px;"><h3>রাউটারে সংযোগ হয়নি</h3><p>{core.h(str(e))}</p><p class="small">কাস্টমারের রাউটারে Remote Management ({t_port}) চালু আছে কি না দেখুন।</p><a href="/admin">ফিরে যান</a></body></html>',
+            status_code=502,
+        )
+
+    resp_headers = {}
+    for k, v in upstream.headers.items():
+        kl = k.lower()
+        if kl in ("content-length", "transfer-encoding", "content-encoding", "connection", "set-cookie", "strict-transport-security", "content-security-policy", "x-frame-options"):
+            continue
+        if kl == "location":
+            resp_headers["Location"] = _rewrite_proxy_location(v, ra_state)
+        else:
+            resp_headers[k] = v
+
+    ctype = (upstream.headers.get("content-type") or "").lower()
+    content = upstream.content
+    if "text/html" in ctype:
+        text = upstream.content.decode("utf-8", errors="replace")
+        text = re.sub(r'((?:href|src|action)\s*=\s*["\'])/(?!rproxy/|/)', r'\1/rproxy/', text, flags=re.IGNORECASE)
+        ext_host, ext_port = core.get_remote_web_host_port()
+        for pat_host in (re.escape(t_ip), re.escape(ext_host or "")):
+            if pat_host:
+                text = re.sub(rf'https?://{pat_host}(?::\d+)?/', '/rproxy/', text, flags=re.IGNORECASE)
+        if re.search(r'<head[^>]*>', text, re.IGNORECASE):
+            text = re.sub(r'(<head[^>]*>)', r'\1' + _RPROXY_SHIM, text, count=1, flags=re.IGNORECASE)
+        else:
+            text = _RPROXY_SHIM + text
+        content = text.encode("utf-8", errors="replace")
+        resp_headers["Content-Type"] = "text/html; charset=utf-8"
+    elif "text/css" in ctype:
+        text = upstream.content.decode("utf-8", errors="replace")
+        text = re.sub(r'url\((["\']?)/(?!rproxy/|/)', r'url(\1/rproxy/', text, flags=re.IGNORECASE)
+        content = text.encode("utf-8", errors="replace")
+
+    resp = Response(content=content, status_code=upstream.status_code, headers=resp_headers)
+    for ck, cv in upstream.cookies.items():
+        if ck != core.COOKIE_NAME:
+            resp.set_cookie(key=ck, value=cv, path="/rproxy", httponly=False, samesite="lax")
+    return resp
 
 
 @router.post("/admin/router-access/restore")
