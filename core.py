@@ -2,6 +2,7 @@ import html
 import hashlib
 import json
 import secrets
+import ssl
 import datetime
 import logging
 import time
@@ -9,6 +10,7 @@ import threading
 from typing import Optional
 from urllib.parse import urlparse
 import requests
+from requests.adapters import HTTPAdapter
 from fastapi import Request
 from itsdangerous import URLSafeSerializer, BadSignature
 
@@ -223,10 +225,32 @@ def restore_olt_forward(force: bool = False) -> bool:
     return True
 
 
+class LegacyRouterTLSAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+        try:
+            ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+        except Exception:
+            pass
+        kwargs["ssl_context"] = ctx
+        return super().init_poolmanager(*args, **kwargs)
+
+
+def get_router_http_session() -> requests.Session:
+    sess = requests.Session()
+    sess.verify = False
+    sess.mount("https://", LegacyRouterTLSAdapter())
+    return sess
+
+
 def probe_customer_router(direct_url: str, target_ip: str, target_port: int):
     host_hdr = f"{target_ip}:{int(target_port)}" if int(target_port) not in (80, 443) else target_ip
     try:
-        resp = requests.get(
+        sess = get_router_http_session()
+        resp = sess.get(
             direct_url,
             headers={"Host": host_hdr, "User-Agent": "Mozilla/5.0"},
             timeout=5,
@@ -303,6 +327,8 @@ def auto_connect_customer_router(cust: dict, ttl_seconds: int = 600) -> dict:
         rule_id = api.set_customer_router_forward(target_ip, queue[0][0])
         current_nat_port = queue[0][0]
         tried = set()
+        http_sess = get_router_http_session()
+        first_non_timeout_err = ""
 
         while queue:
             port, scheme = queue.pop(0)
@@ -316,19 +342,24 @@ def auto_connect_customer_router(cust: dict, ttl_seconds: int = 600) -> dict:
 
             host_hdr = f"{target_ip}:{port}" if port not in (80, 443) else target_ip
             probe_url = f"{scheme}://{host}:{ext_port}/"
+            t_out = 3.5 if port in (saved_port, 443, 80, 8080) else 2.0
             try:
-                resp = requests.get(
+                resp = http_sess.get(
                     probe_url,
                     headers={"Host": host_hdr, "User-Agent": "Mozilla/5.0"},
-                    timeout=2.2,
+                    timeout=t_out,
                     verify=False,
                     allow_redirects=False,
                 )
             except requests.exceptions.SSLError as e:
                 last_err = str(e)
+                if not first_non_timeout_err:
+                    first_non_timeout_err = last_err
                 continue
             except requests.exceptions.RequestException as e:
                 last_err = str(e)
+                if not first_non_timeout_err and "timed out" not in last_err.lower():
+                    first_non_timeout_err = last_err
                 if scheme == "http" and (port, "https") not in tried and "RemoteDisconnected" in str(e):
                     queue.insert(0, (port, "https"))
                 continue
@@ -357,7 +388,8 @@ def auto_connect_customer_router(cust: dict, ttl_seconds: int = 600) -> dict:
         api.close()
 
     if not found_port:
-        raise RuntimeError(f"রাউটারের কোনো পোর্টে (80/443/8080/8443/8888) সাড়া পাওয়া যায়নি ({last_err or 'No response'})। কাস্টমারের রাউটারে Remote Management চালু আছে কি না দেখুন।")
+        err_detail = first_non_timeout_err or last_err or "No response"
+        raise RuntimeError(f"রাউটারের কোনো পোর্টে (80/443/8080/8443/8888) সাড়া পাওয়া যায়নি ({err_detail})। কাস্টমারের রাউটারে Remote Management চালু আছে কি না দেখুন।")
 
     database.update_customer_router_info(cust["id"], found_port, found_scheme, cust.get("router_pass") or "")
     state = {

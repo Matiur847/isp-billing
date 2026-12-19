@@ -787,13 +787,14 @@ async def router_reverse_proxy(request: Request, rest: str = ""):
     visited_hops = set()
     req_method = request.method
     req_data = body if body else None
+    http_sess = core.get_router_http_session()
 
     for _hop in range(4):
         target_url = f"{cur_scheme}://{ext_host}:{ext_port}{cur_path}"
         hop_key = (req_method, target_url)
         visited_hops.add(hop_key)
         try:
-            upstream = requests.request(
+            upstream = http_sess.request(
                 method=req_method,
                 url=target_url,
                 headers=fwd_headers,
