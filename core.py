@@ -1,6 +1,7 @@
 import html
 import hashlib
 import json
+import re
 import secrets
 import ssl
 import datetime
@@ -110,28 +111,67 @@ def save_olt_config_task(reason: str = "Manual") -> dict:
         return {"ok": False, "error": err_txt}
 
 
-def periodic_olt_autosave_task():
-    if database.get_setting("olt_auto_save", "yes") != "yes":
-        return
-    if not database.get_setting("olt_url", "").strip():
-        return
-    if get_router_access_state():
+def _build_olt_config_snapshot(olt_data: dict) -> dict:
+    snap = {}
+    for o in olt_data.get("onus", []):
+        key = f"{int(o.get('pon_id') or 0)}:{int(o.get('onu_id') or 0)}"
+        snap[key] = {
+            "sn": (o.get("sn") or "").strip().upper(),
+            "desc": (o.get("description") or "").strip(),
+            "profile": (o.get("profile") or "").strip(),
+            "mode": (o.get("mode") or "").strip(),
+            "line": (o.get("line_profile") or "").strip(),
+            "srv": (o.get("service_profile") or "").strip(),
+            "vlan": (o.get("vlan") or "").strip(),
+        }
+    return snap
+
+
+def update_olt_snapshot_entry(pon_id: int, onu_id: int, linename: str, srvname: str):
+    """Updates a single ONU in the saved snapshot after website VLAN change so background watcher won't double-save."""
+    raw = database.get_setting("olt_config_snapshot", "").strip()
+    if not raw:
         return
     try:
-        interval_hours = int(database.get_setting("olt_autosave_hours", "3") or 0)
+        snap = json.loads(raw)
+        if not isinstance(snap, dict):
+            return
+        key = f"{int(pon_id)}:{int(onu_id)}"
+        entry = snap.get(key)
+        if isinstance(entry, dict):
+            entry["line"] = (linename or "").strip()
+            entry["srv"] = (srvname or "").strip()
+            m = re.search(r'(\d+)$', (linename or "").strip())
+            entry["vlan"] = m.group(1) if m else (linename or "").strip()
+            database.set_setting("olt_config_snapshot", json.dumps(snap, sort_keys=True, separators=(",", ":")))
     except Exception:
-        interval_hours = 3
-    if interval_hours <= 0:
-        return
-    last_saved = database.get_setting("olt_last_saved_at", "").strip()
-    if last_saved:
-        try:
-            last_dt = datetime.datetime.strptime(last_saved[:19], "%Y-%m-%d %H:%M:%S")
-            if (datetime.datetime.now() - last_dt).total_seconds() < interval_hours * 3600:
-                return
-        except Exception:
-            pass
-    save_olt_config_task("Scheduled Auto-Save")
+        pass
+
+
+def check_olt_changes_and_autosave(olt_data: dict) -> bool:
+    """Compares current OLT ONU/VLAN/Profile config with last snapshot; saves to Flash ONLY if something changed."""
+    if not olt_data or not olt_data.get("onus"):
+        return False
+    cur_snap = _build_olt_config_snapshot(olt_data)
+    cur_json = json.dumps(cur_snap, sort_keys=True, separators=(",", ":"))
+    prev_json = database.get_setting("olt_config_snapshot", "").strip()
+
+    if not prev_json:
+        database.set_setting("olt_config_snapshot", cur_json)
+        return False
+
+    if cur_json == prev_json:
+        return False
+
+    if database.get_setting("olt_auto_save", "yes") != "yes":
+        database.set_setting("olt_config_snapshot", cur_json)
+        return False
+
+    res = save_olt_config_task("Auto-Save: OLT Change Detected")
+    if res.get("ok"):
+        database.set_setting("olt_config_snapshot", cur_json)
+        return True
+    return False
 
 
 def get_block_mode() -> str:
@@ -498,7 +538,8 @@ def auto_sync_olt_links_task():
                 links.append((matched[0]["id"], o["pon_id"], o["onu_id"], o.get("sn") or ""))
         if links:
             save_auto_links_task(links)
-        return {"linked": len(links)}
+        auto_saved = check_olt_changes_and_autosave(olt_data)
+        return {"linked": len(links), "auto_saved": auto_saved}
     except Exception as e:
         logger.error(f"auto_sync_olt_links_task error: {e}")
         return {"linked": 0, "error": str(e)}

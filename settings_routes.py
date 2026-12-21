@@ -31,7 +31,6 @@ def settings_page(request: Request, msg: Optional[str] = None):
     oas = s.get("olt_auto_save", "yes")
     oas_yes = "selected" if oas == "yes" else ""
     oas_no = "selected" if oas != "yes" else ""
-    oas_hrs = core.h(s.get("olt_autosave_hours", "3"))
     db_status = '<span class="badge bg-success fs-6">PostgreSQL চালু আছে (ডেটা স্থায়ী থাকবে ✅)</span>' if database.IS_POSTGRES else '<span class="badge bg-warning text-dark fs-6">SQLite চলছে (Render-এ স্থায়ী করতে DATABASE_URL দিন ⚠️)</span>'
     msg_html = f'<div class="alert alert-success alert-dismissible fade show">{core.h(msg)}<button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>' if msg else ""
 
@@ -57,10 +56,7 @@ def settings_page(request: Request, msg: Optional[str] = None):
             <div class="mb-2"><label class="form-label fw-bold">OLT Web URL</label><input type="text" name="olt_url" class="form-control" value="{core.h(s.get('olt_url',''))}"></div>
             <div class="mb-2"><label class="form-label fw-bold">OLT Username</label><input type="text" name="olt_user" class="form-control" value="{core.h(s.get('olt_user','admin'))}"></div>
             <div class="mb-2"><label class="form-label fw-bold">OLT Password (না বদলালে ফাঁকা রাখুন)</label><input type="password" name="olt_pass" class="form-control" placeholder="••••••••"></div>
-            <div class="row g-2 mb-3">
-                <div class="col-6"><label class="form-label fw-bold">OLT Flash Auto-Save</label><select name="olt_auto_save" class="form-select"><option value="yes" {oas_yes}>চালু (প্রতি চেঞ্জে অটো সেভ)</option><option value="no" {oas_no}>বন্ধ</option></select></div>
-                <div class="col-6"><label class="form-label fw-bold">পিরিয়ডিক সেভ (ঘণ্টা)</label><input type="number" name="olt_autosave_hours" class="form-control" min="0" max="24" value="{oas_hrs}"></div>
-            </div>
+            <div class="mb-3"><label class="form-label fw-bold">OLT Flash Smart Auto-Save</label><select name="olt_auto_save" class="form-select"><option value="yes" {oas_yes}>চালু (ওয়েবসাইট বা OLT-তে চেঞ্জ হলেই অটো সেভ)</option><option value="no" {oas_no}>বন্ধ</option></select></div>
             <button type="button" class="btn btn-outline-dark btn-sm fw-bold" onclick="testConn('/api/test-olt','oltTestRes')">OLT টেস্ট করুন</button><div id="oltTestRes" class="mt-2 small"></div><hr class="my-3">
             <div class="mb-2"><label class="form-label fw-bold">ISP নাম</label><input type="text" name="company_name" class="form-control" value="{company}"></div>
             <div class="mb-2"><label class="form-label fw-bold">বিকাশ নম্বর</label><input type="text" name="bkash_number" class="form-control" value="{core.h(s.get('bkash_number',''))}"></div>
@@ -105,13 +101,9 @@ def admin_test_dummy_sms(request: Request, trx_id: str = Form(...), amount: floa
 
 
 @router.post("/admin/settings/save")
-def save_settings_action(request: Request, background_tasks: BackgroundTasks, router_driver: str = Form("mikrotik_api"), mikrotik_host: str = Form(""), mikrotik_port: str = Form("8728"), mikrotik_user: str = Form("admin"), mikrotik_pass: str = Form(""), block_mode: str = Form("address_list"), olt_driver: str = Form("vsol_gpon_web"), olt_url: str = Form(""), olt_user: str = Form("admin"), olt_pass: str = Form(""), olt_auto_save: str = Form("yes"), olt_autosave_hours: str = Form("3"), company_name: str = Form(""), bkash_number: str = Form(""), new_admin_password: str = Form(""), webhook_secret: str = Form("")):
+def save_settings_action(request: Request, background_tasks: BackgroundTasks, router_driver: str = Form("mikrotik_api"), mikrotik_host: str = Form(""), mikrotik_port: str = Form("8728"), mikrotik_user: str = Form("admin"), mikrotik_pass: str = Form(""), block_mode: str = Form("address_list"), olt_driver: str = Form("vsol_gpon_web"), olt_url: str = Form(""), olt_user: str = Form("admin"), olt_pass: str = Form(""), olt_auto_save: str = Form("yes"), company_name: str = Form(""), bkash_number: str = Form(""), new_admin_password: str = Form(""), webhook_secret: str = Form("")):
     if not core.is_authenticated(request): return RedirectResponse(url="/login")
-    try:
-        hrs_clean = str(max(0, min(24, int(olt_autosave_hours or 3))))
-    except Exception:
-        hrs_clean = "3"
-    for k, v in [("router_driver", router_driver), ("mikrotik_host", mikrotik_host.strip()), ("mikrotik_port", mikrotik_port.strip()), ("mikrotik_user", mikrotik_user.strip()), ("block_mode", block_mode), ("olt_driver", olt_driver), ("olt_url", olt_url.strip()), ("olt_user", olt_user.strip()), ("olt_auto_save", "yes" if olt_auto_save == "yes" else "no"), ("olt_autosave_hours", hrs_clean), ("company_name", company_name.strip()), ("bkash_number", bkash_number.strip())]:
+    for k, v in [("router_driver", router_driver), ("mikrotik_host", mikrotik_host.strip()), ("mikrotik_port", mikrotik_port.strip()), ("mikrotik_user", mikrotik_user.strip()), ("block_mode", block_mode), ("olt_driver", olt_driver), ("olt_url", olt_url.strip()), ("olt_user", olt_user.strip()), ("olt_auto_save", "yes" if olt_auto_save == "yes" else "no"), ("company_name", company_name.strip()), ("bkash_number", bkash_number.strip())]:
         database.set_setting(k, v)
     if mikrotik_pass.strip(): database.set_setting("mikrotik_pass", mikrotik_pass.strip())
     if olt_pass.strip(): database.set_setting("olt_pass", olt_pass.strip())

@@ -264,7 +264,7 @@ def init_db():
         "olt_user": os.environ.get("OLT_USER", "admin"),
         "olt_pass": os.environ.get("OLT_PASS", ""),
         "olt_auto_save": "yes",
-        "olt_autosave_hours": "3",
+        "olt_config_snapshot": "",
         "olt_last_saved_at": "",
         "olt_last_save_status": "",
     }

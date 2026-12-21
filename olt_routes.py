@@ -148,11 +148,10 @@ def olt_dashboard(request: Request, background_tasks: BackgroundTasks, pon_id: s
     msg_html = f'<div class="alert alert-success alert-dismissible fade show">{core.h(msg)}<button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>' if msg else ""
 
     olt_auto_save = database.get_setting("olt_auto_save", "yes") == "yes"
-    olt_autosave_hrs = database.get_setting("olt_autosave_hours", "3")
     olt_last_saved = database.get_setting("olt_last_saved_at", "") or "এখনো হয়নি"
     olt_save_st = database.get_setting("olt_last_save_status", "") or ("চালু আছে" if olt_auto_save else "বন্ধ")
     autosave_pill = (
-        f'<span class="badge bg-success"><i class="fa-solid fa-shield-halved me-1"></i> Auto-Save ON (প্রতি চেঞ্জে + প্রতি {core.h(olt_autosave_hrs)} ঘণ্টায়)</span>'
+        '<span class="badge bg-success"><i class="fa-solid fa-shield-halved me-1"></i> Smart Auto-Save ON (ওয়েবসাইট বা OLT-তে চেঞ্জ হলেই অটো সেভ)</span>'
         if olt_auto_save
         else '<span class="badge bg-secondary">Auto-Save OFF</span>'
     )
@@ -295,6 +294,7 @@ def olt_change_vlan(request: Request, pon_id: int = Form(...), onu_id: int = For
             save_status = f"OK (VLAN Change GPON0/{pon_id}:{onu_id})"
             database.set_setting("olt_last_saved_at", saved_at)
             database.set_setting("olt_last_save_status", save_status)
+            core.update_olt_snapshot_entry(pon_id, onu_id, linename, srvname)
         ok_msg = f"GPON0/{pon_id}:{onu_id} এর VLAN ({linename}) পরিবর্তন ও OLT Flash-এ অটো-সেভ হয়েছে!" if auto_save_on else f"GPON0/{pon_id}:{onu_id} এর VLAN ({linename}) পরিবর্তন হয়েছে!"
         if request.headers.get("x-ajax") == "1":
             return JSONResponse({"ok": True, "linename": linename, "srvname": srvname, "saved_at": saved_at, "save_status": save_status, "msg": ok_msg})
