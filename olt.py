@@ -35,7 +35,8 @@ class BaseOLT:
     def get_onu_optical(self, pon_id: int, onu_id: int) -> dict: raise NotImplementedError
     def reboot_onu(self, pon_id: int, onu_id: int) -> bool: raise NotImplementedError
     def deactivate_onu(self, pon_id: int, onu_id: int) -> bool: raise NotImplementedError
-    def set_onu_vlan_profile(self, pon_id: int, onu_id: int, linename: str, srvname: str) -> bool: raise NotImplementedError
+    def set_onu_vlan_profile(self, pon_id: int, onu_id: int, linename: str, srvname: str, auto_save: bool = True) -> bool: raise NotImplementedError
+    def save_config(self) -> bool: raise NotImplementedError
 
 
 class VsolGponWebOLT(BaseOLT):
@@ -279,8 +280,30 @@ class VsolGponWebOLT(BaseOLT):
         finally:
             self.logout()
 
+    def _save_config_in_session(self) -> bool:
+        """Triggers V-SOL OLT Flash Save (/action/configsave.html?who=1) inside an active logged-in session."""
+        save_page = f"{self.base_url}/action/configsave.html"
+        resp = self.session.get(
+            f"{save_page}?who=1",
+            headers={"Referer": save_page},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        if 'name="lgform"' in resp.text or "login_check()" in resp.text:
+            raise ValueError("OLT সেশন শেষ হয়ে যাওয়ায় Flash Save করা যায়নি!")
+        return True
+
+    def save_config(self) -> bool:
+        """Logs into V-SOL OLT and saves running-config to Flash memory."""
+        self.login()
+        try:
+            return self._save_config_in_session()
+        finally:
+            self.logout()
+
     def set_onu_vlan_profile(self, pon_id: int, onu_id: int, linename: str, srvname: str,
-                             alaname: str = "N/A", priname: str = "N/A", fmtname: str = "N/A") -> bool:
+                             alaname: str = "N/A", priname: str = "N/A", fmtname: str = "N/A",
+                             auto_save: bool = True) -> bool:
         self.login()
         try:
             cfg_url = f"{self.base_url}/action/onuprofilebindcfg.html?ponid={int(pon_id)}&onuid={int(onu_id)}"
@@ -306,6 +329,8 @@ class VsolGponWebOLT(BaseOLT):
                 timeout=15,
             )
             resp.raise_for_status()
+            if auto_save:
+                self._save_config_in_session()
             return True
         finally:
             self.logout()

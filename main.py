@@ -20,6 +20,7 @@ async def _expiry_scheduler_loop():
         try:
             await asyncio.to_thread(core.check_expired_users_task)
             await asyncio.to_thread(core.auto_sync_olt_links_task)
+            await asyncio.to_thread(core.periodic_olt_autosave_task)
         except asyncio.CancelledError:
             raise
         except Exception as e:

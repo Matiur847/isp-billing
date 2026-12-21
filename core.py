@@ -90,6 +90,50 @@ def get_olt_conn():
     return get_olt_driver(driver, url, user, pwd)
 
 
+def save_olt_config_task(reason: str = "Manual") -> dict:
+    if not database.get_setting("olt_url", "").strip():
+        return {"ok": False, "error": "OLT Web URL সেট করা নেই!"}
+    if get_router_access_state():
+        return {"ok": False, "error": "কাস্টমার রাউটার রিমোট অ্যাক্সেস চালু থাকায় OLT পোর্ট এখন ব্যস্ত।"}
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        get_olt_conn().save_config()
+        status_txt = f"OK ({reason})"
+        database.set_setting("olt_last_saved_at", now_str)
+        database.set_setting("olt_last_save_status", status_txt)
+        logger.info(f"OLT Flash Save OK [{reason}] at {now_str}")
+        return {"ok": True, "saved_at": now_str, "status": status_txt}
+    except Exception as e:
+        err_txt = str(e)
+        database.set_setting("olt_last_save_status", f"Failed ({reason}: {err_txt[:80]})")
+        logger.error(f"OLT Flash Save failed [{reason}]: {err_txt}")
+        return {"ok": False, "error": err_txt}
+
+
+def periodic_olt_autosave_task():
+    if database.get_setting("olt_auto_save", "yes") != "yes":
+        return
+    if not database.get_setting("olt_url", "").strip():
+        return
+    if get_router_access_state():
+        return
+    try:
+        interval_hours = int(database.get_setting("olt_autosave_hours", "3") or 0)
+    except Exception:
+        interval_hours = 3
+    if interval_hours <= 0:
+        return
+    last_saved = database.get_setting("olt_last_saved_at", "").strip()
+    if last_saved:
+        try:
+            last_dt = datetime.datetime.strptime(last_saved[:19], "%Y-%m-%d %H:%M:%S")
+            if (datetime.datetime.now() - last_dt).total_seconds() < interval_hours * 3600:
+                return
+        except Exception:
+            pass
+    save_olt_config_task("Scheduled Auto-Save")
+
+
 def get_block_mode() -> str:
     return database.get_setting("block_mode", "address_list")
 

@@ -1,4 +1,5 @@
 import time
+import datetime
 from typing import Optional
 from fastapi import APIRouter, Request, Form, BackgroundTasks
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
@@ -146,6 +147,33 @@ def olt_dashboard(request: Request, background_tasks: BackgroundTasks, pon_id: s
     err_html = f'<div class="alert alert-danger"><b>OLT কানেকশন ত্রুটি:</b> {core.h(olt_error)} — <a href="/admin/settings">Settings</a> চেক করুন।</div>' if olt_error else ""
     msg_html = f'<div class="alert alert-success alert-dismissible fade show">{core.h(msg)}<button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>' if msg else ""
 
+    olt_auto_save = database.get_setting("olt_auto_save", "yes") == "yes"
+    olt_autosave_hrs = database.get_setting("olt_autosave_hours", "3")
+    olt_last_saved = database.get_setting("olt_last_saved_at", "") or "এখনো হয়নি"
+    olt_save_st = database.get_setting("olt_last_save_status", "") or ("চালু আছে" if olt_auto_save else "বন্ধ")
+    autosave_pill = (
+        f'<span class="badge bg-success"><i class="fa-solid fa-shield-halved me-1"></i> Auto-Save ON (প্রতি চেঞ্জে + প্রতি {core.h(olt_autosave_hrs)} ঘণ্টায়)</span>'
+        if olt_auto_save
+        else '<span class="badge bg-secondary">Auto-Save OFF</span>'
+    )
+    save_bar_html = f"""
+    <div class="card border-0 shadow-sm p-2 px-3 mb-3 bg-white">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 small">
+            <div class="d-flex flex-wrap align-items-center gap-2">
+                {autosave_pill}
+                <span class="text-muted"><b>সর্বশেষ Flash Save:</b> <span id="oltLastSaved">{core.h(olt_last_saved)}</span></span>
+                <span class="text-muted">(<span id="oltSaveStatus">{core.h(olt_save_st)}</span>)</span>
+            </div>
+            <div class="d-flex gap-2">
+                <form method="POST" action="/admin/olt/save-config" class="m-0" onsubmit="return ajaxOltSave(event,this)">
+                    <input type="hidden" name="back_pon" value="{core.h(pon_id)}">
+                    <button type="submit" id="oltSaveBtn" class="btn btn-sm btn-success fw-bold"><i class="fa-solid fa-floppy-disk me-1"></i> Save OLT Flash</button>
+                </form>
+                <a href="/admin/settings" class="btn btn-sm btn-outline-secondary"><i class="fa-solid fa-gear"></i></a>
+            </div>
+        </div>
+    </div>"""
+
     return f"""<!DOCTYPE html><html lang="bn"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>{company} - OLT Monitor</title>
 <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
@@ -158,6 +186,7 @@ def olt_dashboard(request: Request, background_tasks: BackgroundTasks, pon_id: s
         <div class="col-4"><div class="card p-3 bg-success text-white border-0"><small>অনলাইন</small><h3 class="fw-bold mb-0">{olt_data['online']}</h3></div></div>
         <div class="col-4"><div class="card p-3 bg-danger text-white border-0"><small>অফলাইন</small><h3 class="fw-bold mb-0">{olt_data['offline']}</h3></div></div>
     </div>
+    {save_bar_html}
     <div class="card p-3 mb-3 border-0 shadow-sm"><div class="d-flex flex-wrap justify-content-between align-items-center gap-2"><div class="d-flex flex-wrap gap-1">{pon_buttons}</div><input type="text" id="onuSearch" class="form-control" style="max-width:340px;" placeholder="গ্রাহকের নাম, MAC, SN, VLAN বা ONU খুঁজুন..." onkeyup="filterOnus()"></div></div>
     <div class="card border-0 shadow-sm"><div class="table-responsive"><table class="table table-hover align-middle mb-0">
         <thead class="table-light"><tr><th>ONU / Model</th><th>Status</th><th>গ্রাহক ও MAC</th><th>Serial (SN)</th><th>বর্তমান VLAN</th><th>১-ক্লিক VLAN বদল</th><th>Action</th></tr></thead>
@@ -199,6 +228,7 @@ async function ajaxVlanForm(e,form,vlabel){{
         const d=await res.json();
         if(!d.ok){{showOltToast(d.error||"ব্যর্থ!",false);btn.disabled=false;btn.innerText="VLAN "+vlabel;return false;}}
         showOltToast(d.msg,true);
+        if(d.saved_at){{const ls=document.getElementById("oltLastSaved");if(ls)ls.innerText=d.saved_at;const st=document.getElementById("oltSaveStatus");if(st)st.innerText=d.save_status||"OK";}}
         const cell=document.getElementById(`vlan-cell-${{pon}}-${{onu}}`);
         if(cell)cell.innerHTML=`<span class="badge bg-primary fs-6">VLAN ${{vlabel}}</span><div class="small text-muted">${{d.linename}} / ${{d.srvname}}</div>`;
         const row=document.getElementById(`onu-row-${{pon}}-${{onu}}`);
@@ -217,7 +247,38 @@ async function ajaxOltReboot(e,el){{
     catch(err){{showOltToast("নেটওয়ার্ক ত্রুটি!",false);}}
     return false;
 }}
+async function ajaxOltSave(e,form){{
+    e.preventDefault();
+    const btn=document.getElementById("oltSaveBtn");
+    const oldHtml=btn.innerHTML;
+    btn.disabled=true;btn.innerHTML='<span class="spinner-border spinner-border-sm me-1"></span> সেভ হচ্ছে...';
+    try{{
+        const r=await fetch(form.action,{{method:"POST",body:new FormData(form),headers:{{"X-Ajax":"1"}}}});
+        const d=await r.json();
+        showOltToast(d.ok?d.msg:(d.error||"সেভ ব্যর্থ!"),d.ok);
+        if(d.ok&&d.saved_at){{
+            const ls=document.getElementById("oltLastSaved");if(ls)ls.innerText=d.saved_at;
+            const st=document.getElementById("oltSaveStatus");if(st)st.innerText=d.status||"OK";
+        }}
+    }}catch(err){{showOltToast("নেটওয়ার্ক ত্রুটি!",false);}}
+    btn.disabled=false;btn.innerHTML=oldHtml;
+    return false;
+}}
 </script></body></html>"""
+
+
+@router.post("/admin/olt/save-config")
+def olt_save_config(request: Request, back_pon: str = Form("2")):
+    if not core.is_authenticated(request):
+        return RedirectResponse(url="/login")
+    res = core.save_olt_config_task("Manual Flash Save")
+    if request.headers.get("x-ajax") == "1":
+        if res.get("ok"):
+            return JSONResponse({"ok": True, "saved_at": res["saved_at"], "status": res["status"], "msg": "OLT কনফিগারেশন স্থায়ীভাবে Flash-এ সেভ হয়েছে!"})
+        return JSONResponse({"ok": False, "error": res.get("error", "সেভ ব্যর্থ হয়েছে!")})
+    if res.get("ok"):
+        return RedirectResponse(url=f"/admin/olt?pon_id={back_pon}&msg=OLT+কনফিগারেশন+স্থায়ীভাবে+Flash-এ+সেভ+হয়েছে!", status_code=303)
+    return RedirectResponse(url=f"/admin/olt?pon_id={back_pon}&msg=OLT+Flash+Save+ব্যর্থ:+{res.get('error','')}", status_code=303)
 
 
 @router.post("/admin/olt/change-vlan")
@@ -225,11 +286,19 @@ def olt_change_vlan(request: Request, pon_id: int = Form(...), onu_id: int = For
     if not core.is_authenticated(request):
         return RedirectResponse(url="/login")
     try:
-        core.get_olt_conn().set_onu_vlan_profile(pon_id, onu_id, linename, srvname)
+        auto_save_on = database.get_setting("olt_auto_save", "yes") == "yes"
+        core.get_olt_conn().set_onu_vlan_profile(pon_id, onu_id, linename, srvname, auto_save=auto_save_on)
         core.OLT_CACHE.clear()
+        saved_at, save_status = "", ""
+        if auto_save_on:
+            saved_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            save_status = f"OK (VLAN Change GPON0/{pon_id}:{onu_id})"
+            database.set_setting("olt_last_saved_at", saved_at)
+            database.set_setting("olt_last_save_status", save_status)
+        ok_msg = f"GPON0/{pon_id}:{onu_id} এর VLAN ({linename}) পরিবর্তন ও OLT Flash-এ অটো-সেভ হয়েছে!" if auto_save_on else f"GPON0/{pon_id}:{onu_id} এর VLAN ({linename}) পরিবর্তন হয়েছে!"
         if request.headers.get("x-ajax") == "1":
-            return JSONResponse({"ok": True, "linename": linename, "srvname": srvname, "msg": f"GPON0/{pon_id}:{onu_id} এর VLAN ({linename}) পরিবর্তন হয়েছে!"})
-        return RedirectResponse(url=f"/admin/olt?pon_id={back_pon}&refresh=1&msg=GPON0/{pon_id}:{onu_id}+এর+VLAN+({linename})+সফলভাবে+পরিবর্তন+হয়েছে!", status_code=303)
+            return JSONResponse({"ok": True, "linename": linename, "srvname": srvname, "saved_at": saved_at, "save_status": save_status, "msg": ok_msg})
+        return RedirectResponse(url=f"/admin/olt?pon_id={back_pon}&refresh=1&msg={ok_msg}", status_code=303)
     except Exception as e:
         if request.headers.get("x-ajax") == "1":
             return JSONResponse({"ok": False, "error": str(e)})
